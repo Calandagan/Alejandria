@@ -73,37 +73,31 @@ The next agent, whatever tool it runs in, reads all of this through the same MCP
 ## How it works
 
 ```mermaid
-flowchart LR
-    subgraph Agents
-        CC[Claude Code]
-        CX[Codex]
-        AG[Antigravity / others]
+flowchart TB
+    A["Coding agents<br/>Claude Code · Codex · Antigravity"]
+
+    subgraph X["Alejandría: one Rust binary, listening on 127.0.0.1 only"]
+        MCP["MCP server"]
+        WEB["Web UI"]
+        W["Watcher"]
+        S["Scribe + notary"]
+        LIB[("Library<br/>Markdown + git")]
+        IDX[("Index<br/>SQLite FTS5")]
     end
 
-    subgraph Alejandria["Alejandría (one Rust binary, 127.0.0.1 only)"]
-        MCP[MCP server<br/>Streamable HTTP]
-        WEB[Web UI]
-        W[Watcher]
-        S[Scribe + notary]
-        LIB[(Library<br/>Markdown + git)]
-        IDX[(Index<br/>SQLite FTS5)]
-    end
+    T[("Agent transcripts and<br/>project repositories<br/>(read-only)")]
+    LLM[["Small CLI model<br/>e.g. Claude Haiku"]]
 
-    T[(Agent transcripts<br/>read-only)]
-    R[(Project repositories<br/>read-only)]
-    LLM[[CLI model<br/>e.g. Claude Haiku]]
-
-    CC & CX & AG <-->|donde_quedamos<br/>registrar_acta<br/>buscar, leer| MCP
-    MCP --> LIB
-    MCP --> IDX
-    W -->|filtered copies| LIB
+    A <-->|"donde_quedamos · registrar_acta<br/>buscar · leer"| MCP
+    MCP -->|session records| LIB
     T --> W
-    R --> W
-    S -->|session record + conversation + diff| LLM
-    LLM -->|cited change entry| S
-    S --> LIB
+    W -->|filtered copies| LIB
+    LIB --> S
+    S <-->|record + conversation + diff<br/>→ cited change entry| LLM
+    S -->|change entries| LIB
     LIB --> IDX
-    WEB --> IDX
+    IDX --> MCP
+    IDX --> WEB
 ```
 
 ### MCP tools
