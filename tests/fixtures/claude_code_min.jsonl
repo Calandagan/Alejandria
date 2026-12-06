@@ -1,0 +1,11 @@
+{"timestamp":"2026-12-05T11:00:00Z","type":"user","isSidechain":false,"cwd":"D:\\Trabajo\\Motor de Datos","gitBranch":"main","sessionId":"sesion-anterior","message":{"content":"Corrige el ejemplo."}}
+{"timestamp":"2026-12-05T11:00:01Z","type":"assistant","isSidechain":true,"cwd":"D:\\Ficticio","sessionId":"sesion-lateral","message":{"model":"modelo-lateral","content":[{"type":"text","text":"Rama lateral"}]}}
+{"timestamp":"2026-12-05T11:00:02Z","type":"assistant","isSidechain":false,"message":{"id":"msg-1","model":"claude-ficticio","content":[{"type":"thinking","thinking":"Pensamiento ficticio"}],"usage":{"input_tokens":4,"cache_creation_input_tokens":6,"cache_read_input_tokens":10,"output_tokens":10}}}
+{"timestamp":"2026-12-05T11:00:03Z","type":"assistant","isSidechain":false,"message":{"id":"msg-1","model":"claude-ficticio","content":[{"type":"text","text":"Voy a corregirlo."}],"usage":{"input_tokens":4,"cache_creation_input_tokens":6,"cache_read_input_tokens":10,"output_tokens":10}}}
+{"timestamp":"2026-12-05T11:00:03Z","type":"assistant","isSidechain":false,"message":{"id":"msg-2","model":"otro-modelo","content":[{"type":"tool_use","id":"edicion-1","name":"Edit","input":{"file_path":"src/a.rs"}}],"usage":{"input_tokens":6,"output_tokens":4}}}
+{"timestamp":"2026-12-05T11:00:04Z","type":"user","isSidechain":false,"message":{"content":[{"type":"tool_result","tool_use_id":"edicion-1","content":"Editado"}]}}
+{"timestamp":"2026-12-05T11:00:05Z","type":"assistant","isSidechain":false,"message":{"id":"msg-3","content":[{"type":"tool_use","id":"prueba-1","name":"PowerShell","input":{"command":"cargo test"}}],"usage":{"input_tokens":5,"output_tokens":3}}}
+{"timestamp":"2026-12-05T11:00:06Z","type":"user","isSidechain":false,"message":{"content":[{"type":"tool_result","tool_use_id":"prueba-1","content":[{"type":"text","text":"test result: ok. 2 passed"}]}]}}
+{"timestamp":"2026-12-05T11:00:07Z","type":"user","isSidechain":false,"isMeta":true,"message":{"content":"<system-reminder>Mensaje inyectado de ejemplo</system-reminder>"}}
+{"type":"progress","message":"avance ficticio"}
+{"timestamp":"2026-12-05T11:00:

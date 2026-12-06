@@ -1,0 +1,15 @@
+# Local tools, build output and data (library, index, logs).
+herramientas/
+target/
+datos/
+.superpowers/
+
+# Local configuration: copy alejandria.example.toml to alejandria.toml.
+alejandria.toml
+# Machine-specific linker settings.
+.cargo/config.toml
+
+# Private working notes, kept only on the author's machine.
+docs/superpowers/
+docs/piloto-hito-1.md
+docs/hito-2-pendientes.md

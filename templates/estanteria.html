@@ -1,0 +1,20 @@
+{% extends "base.html" %}
+{% block contenido %}
+  <h1>Estantería de proyectos</h1>
+  <p>Elige un proyecto para consultar su ficha, sus pendientes y su línea de tiempo.</p>
+  {% if sin_proyectos %}
+    <p>No hay proyectos registrados todavía.</p>
+  {% else %}
+    <ul class="lista-proyectos">
+      {% for proyecto in proyectos %}
+        <li>
+          <article>
+            <h2><a href="/p/{{ proyecto.slug }}">{{ proyecto.nombre }}</a></h2>
+            <p>Proyecto: {{ proyecto.slug }}</p>
+            <p class="texto">{{ proyecto.primera_linea }}</p>
+          </article>
+        </li>
+      {% endfor %}
+    </ul>
+  {% endif %}
+{% endblock %}

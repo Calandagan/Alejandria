@@ -1,0 +1,13 @@
+pub mod app;
+pub mod biblioteca;
+pub mod conversaciones;
+pub mod config;
+pub mod documento;
+pub mod escriba;
+pub mod git;
+pub mod indice;
+pub mod modelo;
+pub mod proyectos;
+pub mod secretos;
+pub mod servicio;
+pub mod vigilante;

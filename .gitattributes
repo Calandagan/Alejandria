@@ -1,0 +1,2 @@
+# Keep LF line endings on every platform: templates and fixtures are compared byte for byte in tests.
+* text=auto eol=lf

@@ -1,0 +1,374 @@
+# Alejandría
+
+**A local, private memory for multi-agent software work.** Coding agents (Claude Code, Codex, Antigravity and
+others) record what they did, and the next agent picks up the work without you having to explain it again.
+
+[![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
+![Status: in development](https://img.shields.io/badge/status-in%20development-orange)
+![Milestone 1 of 3: done](https://img.shields.io/badge/milestone-1%20of%203%20done-brightgreen)
+![Rust](https://img.shields.io/badge/Rust-2024-black?logo=rust)
+
+> **Status:** early development. Milestone 1 (the pilot) is complete and in daily use by its author.
+> Milestones 2 and 3 are planned, and interfaces may still change. See [Roadmap](#roadmap).
+
+---
+
+## Contents
+
+- [The problem](#the-problem)
+- [The proposed solution](#the-proposed-solution)
+- [How it works](#how-it-works)
+- [Design principles](#design-principles)
+- [Preliminary results](#preliminary-results)
+- [How it was built](#how-it-was-built)
+- [Roadmap](#roadmap)
+- [Getting started](#getting-started)
+- [A note on language](#a-note-on-language)
+- [License](#license)
+
+---
+
+## The problem
+
+Many developers now split one project across several AI coding agents: Claude Code for one task, Codex for
+another, Antigravity or OpenCode for a third. Each agent starts with no memory of the others.
+
+Today the continuity lives in the developer's head and in handwritten handoffs. That breaks down in practice:
+
+- **Handoffs go stale.** A handoff written weeks ago describes a project that no longer exists. The next
+  agent has to cross-check it against the code and the logs to rebuild the real state.
+- **"What was tested" gets lost.** An agent says "all tests pass". Did they run? Which ones, in which folder,
+  on which branch? A summary does not keep that evidence.
+- **Work lands in different places.** Main checkout, worktrees, branches, uncommitted changes. The next agent
+  has to find where the last change actually is.
+- **Repository docs are not enough.** `README`, `AGENTS.md` and architecture notes describe the project, not
+  the last session: what was decided, why, and what is still pending.
+- **You become the relay.** You re-explain the same context to every new session, and every gap in your
+  explanation costs time and tokens.
+
+## The proposed solution
+
+Alejandría is a **local documentation library with an [MCP](https://modelcontextprotocol.io) server**. It adds a
+layer on top of each repository's own docs, and never writes into the repositories.
+
+1. **At the start of a session**, an agent calls `donde_quedamos` ("where we left off"). In one short answer,
+   under about 1,500 tokens, it gets:
+   - the project's card;
+   - the last changes: who made them, what, why, where, and what was tested;
+   - what is still pending, the half-finished ideas, and any warnings.
+2. **At the end of a session**, the agent calls `registrar_acta` to file a **session record**: what it did,
+   why, how it verified it, and what is pending. The record shows up immediately as "pending processing".
+3. **In the background**, the **watcher** keeps a filtered copy of every agent conversation and re-reads the
+   project documents.
+4. **The scribe**, a small LLM run through a command-line tool, turns each session record into a **change
+   entry**:
+   - every statement must cite a source: the conversation, the git diff or a document;
+   - a validator (the "notary") rejects entries with uncited claims;
+   - the change entry keeps the difference between *verified* test runs, found in the conversation, and
+     *declared* ones, which the agent only claimed.
+5. **A local web page** shows each project's timeline, entries, conversations and search.
+
+The next agent, whatever tool it runs in, reads all of this through the same MCP tools.
+
+## How it works
+
+```mermaid
+flowchart LR
+    subgraph Agents
+        CC[Claude Code]
+        CX[Codex]
+        AG[Antigravity / others]
+    end
+
+    subgraph Alejandria["Alejandría (one Rust binary, 127.0.0.1 only)"]
+        MCP[MCP server<br/>Streamable HTTP]
+        WEB[Web UI]
+        W[Watcher]
+        S[Scribe + notary]
+        LIB[(Library<br/>Markdown + git)]
+        IDX[(Index<br/>SQLite FTS5)]
+    end
+
+    T[(Agent transcripts<br/>read-only)]
+    R[(Project repositories<br/>read-only)]
+    LLM[[CLI model<br/>e.g. Claude Haiku]]
+
+    CC & CX & AG <-->|donde_quedamos<br/>registrar_acta<br/>buscar, leer| MCP
+    MCP --> LIB
+    MCP --> IDX
+    W -->|filtered copies| LIB
+    T --> W
+    R --> W
+    S -->|session record + conversation + diff| LLM
+    LLM -->|cited change entry| S
+    S --> LIB
+    LIB --> IDX
+    WEB --> IDX
+```
+
+### MCP tools
+
+The tool names are in Spanish (see [A note on language](#a-note-on-language)).
+
+| Tool | What it does |
+| --- | --- |
+| `proyectos` | Lists the registered projects with the first line of each card. |
+| `donde_quedamos(proyecto)` | "Where we left off". Returns the card, the last changes (who, what, why, where, what was tested), pending items, ideas and warnings, under a fixed size budget. |
+| `registrar_acta(...)` | Files a session record: `proyecto`, `modelo`, `carpeta`, `que_hice`, `por_que`, `verificacion`, `pendiente`, and optionally `archivos`, `ideas` and `sesion`. The record is secret-filtered and queued for the scribe. |
+| `buscar(consulta, ...)` | Keyword search over session records, change entries, cards, conversations and documents. |
+| `leer(id_o_ruta, nivel)` | Reads an entry as a summary, in full, or with its sources. Takes ids such as `C-…`, `A-…`, `FICHA:<slug>`, `conv:<tool>:<session>#m<n>` and `doc:<path>`. |
+| `historial_archivo(proyecto, ruta)` | The change history of one file of a project. |
+
+### Main pieces
+
+- **Library.** A folder of Markdown files with TOML headers, versioned with its own git repository. Each project
+  has:
+  - a `proyecto.toml`;
+  - a card (`FICHA.md`);
+  - its session records (`A-…`);
+  - its change entries (`C-…`);
+  - filtered copies of its conversations.
+- **Index.** A SQLite database with full-text search (FTS5). It also holds the scribe's job queue and its daily
+  token usage. It can always be rebuilt from the library.
+- **Watcher.**
+  - Reads Claude Code and Codex transcripts and assigns each one to a project by its working folder.
+  - Extracts edits and test runs, keeping the exit code and the output tail.
+  - Stores a secret-filtered copy of each conversation.
+  - Re-reads project documents, honoring `.gitignore` in git locations.
+- **Scribe.** Processes the queue with retries and backoff. It tells apart:
+  - provider *availability* errors (rate limit, overload, network): it waits an hour, with no cap;
+  - real failures: it surfaces them after six attempts.
+
+  It enforces a daily token cap, and it defers a record whose conversation copy is not fresh yet.
+- **Notary.** Deterministic validation of the scribe's output:
+  - every statement carries a citation;
+  - cited sources exist;
+  - there are no fenced code blocks;
+  - titles are short and single-line.
+
+  A rejected answer gets one correction attempt with the reasons.
+- **Secret filter.** Applied on the way in, to records, conversations and diffs:
+  - it redacts API keys, tokens, passwords and private keys, with canary tests;
+  - configured paths, such as `.env*`, keys and credential files, are never read at all.
+
+## Design principles
+
+- **Local and private.** One executable. The server listens only on `127.0.0.1`. Nothing leaves your machine
+  except the scribe's model call, and that call only gets filtered material.
+- **Read-only towards your projects.** Alejandría reads repositories and agent transcripts. It never writes to
+  them.
+- **Evidence over claims.**
+  - A test run counts as *verified* only when the conversation shows the command and its result.
+  - Otherwise it stays *declared, without evidence*.
+  - Every statement in a change entry cites where it came from.
+- **Immediate visibility.** A session record appears in `donde_quedamos` as soon as it is filed, even if the
+  scribe is busy or its provider is down. When the change entry arrives, it replaces the record.
+- **Additive.** It complements each repository's own documentation; it does not replace it.
+- **Bounded cost.** The scribe uses a small model, a daily token cap, and one correction attempt per record.
+
+## Preliminary results
+
+The milestone 1 pilot ran on a real private project with several components (a web UI, a backend and native
+helpers), on 2026-12-06. It is **a single trial, not a benchmark**.
+
+**Setup**
+
+- **Baseline:** a new Claude Code session (Claude Opus) got the developer's usual handoff, a 48 KB Markdown
+  document written about seven weeks earlier.
+- **Relay with Alejandría:**
+  - Codex did a real task: extending the Latin-American Spanish localization of the web UI. It filed a session
+    record.
+  - The scribe turned the record into a cited change entry in **83 seconds**.
+  - A new Claude Code session (Claude Opus) got only this prompt: *"Continue the last work in \<project> using
+    Alejandría"*.
+
+**Measurements**
+
+| Measure | Baseline (handoff) | Relay with Alejandría |
+| --- | --- | --- |
+| Time until it said how it would continue | 101 s | 100 s |
+| Tokens until that point | 872,819 in (mostly cache reads), 9,411 out | 1,418,101 in (mostly cache reads), 9,667 out |
+| Found the right location (folder, branch, uncommitted state) | Yes, after cross-checking the stale handoff with the log and the code | Yes, directly from the change entry |
+| Knew what was tested and what was pending | Rebuilt it; the handoff carried 8 open questions and an old state | Yes. It resumed exactly the pending item and ran the tests as a baseline (387 → 388 passing) |
+| Asked the developer anything | Yes, one question at the end | No. It worked 33 minutes with 7 subagents and filed its own session record |
+| Scribe cost | — | $0.0148 for the Codex record and $0.0141 for the Claude record, one attempt each |
+
+**What this suggests**
+
+- **The difference is not speed.** Time to decide was about the same.
+- **The difference is the reconstruction.** The relayed session did not rebuild the state from stale notes and
+  did not need to ask anything.
+- **The loop closes.** It left its own record, so the next agent can continue the same way.
+- **The cost is small.** It was about a cent and a half per record.
+
+**Limitations.** Read the results with care:
+- the two tasks were different;
+- the baseline prompt asked not to change anything, so a closing question was expected;
+- the relay used more input tokens, mostly cache reads;
+- this is one run on one project.
+
+Milestone 2 will measure on a larger history.
+
+## How it was built
+
+Alejandría was designed and directed by its author and implemented with AI coding agents, under a
+spec-first process with independent review. Every step was reviewed before moving on.
+
+1. **Design.** A written spec settled:
+   - the problem and the goals;
+   - what is out of scope and what would count as failure;
+   - the architecture, the MCP interface, the milestones and the pilot's success criterion.
+2. **Plan.** Milestone 1 was split into 11 tasks. Each one has exact interfaces, values and tests.
+3. **Implementation.** Each task was implemented by a coding agent, mostly OpenAI Codex CLI, following
+   test-driven development. A Claude Code session (Claude Opus) acted as orchestrator and auditor:
+   - it wrote each task's brief;
+   - it read every diff;
+   - it ran the full suite;
+   - it sent defects back.
+4. **Review.**
+   - **Per task:** an independent reviewer agent checked each task for spec compliance and code quality.
+   - **Whole branch:** a final review of the whole branch found 7 important and 17 minor issues. They were
+     fixed in follow-up rounds, and each round was re-reviewed.
+   - **Live:** a check on the deployed server caught one more presentation defect.
+5. **Pilot.** The pilot described above was run on a real project.
+
+The result is one Rust binary with **337 automated tests**: unit, integration and end-to-end, including
+secret-filter canaries.
+
+## Roadmap
+
+**Milestone 1. Pilot: done.** A real handoff from another agent to Claude, on one project. It includes:
+- the library with secret filtering on ingest;
+- the five core MCP tools plus `proyectos`;
+- the watcher with Claude Code and Codex readers;
+- the scribe and the notary;
+- a minimal project card;
+- a basic web page.
+
+**Milestone 2. Rebuilding a project's history: planned.**
+- Reconstruct a full project history from its documents and past conversations, starting with a cost estimate.
+- Readers for **OpenCode** and **Antigravity**.
+- An explicit per-connection agent identifier. Several MCP clients currently identify themselves the same way.
+- Anchoring each session record to its exact point in the conversation.
+- Known issues from the milestone 1 review: reader gaps, scale, and small presentation details.
+
+**Milestone 3. The rest: planned.**
+- Semantic search, only if the measurements show that keyword search is not enough.
+- The remaining web views.
+- Optional hooks.
+- Several projects.
+
+**Later.** Optionally move the library to a private VPS.
+
+## Getting started
+
+> Alejandría is early software, developed and tested on **Windows 11** with stable Rust. Linux and macOS are
+> untested.
+
+### Requirements
+
+- [Rust](https://www.rust-lang.org/tools/install), stable toolchain (edition 2024).
+- `git` on the `PATH`.
+- For the scribe (optional): a command-line model. The example configuration uses
+  [Claude Code](https://docs.claude.com/en/docs/claude-code) in print mode with a small model.
+
+> **Windows, GNU toolchain:** if the path of your Rust toolchain or of the checkout contains non-ASCII
+> characters, the MinGW linker can fail. Use the default MSVC toolchain, or point Cargo at Rust's bundled
+> `lld` in a local `.cargo/config.toml`:
+>
+> ```toml
+> [target.x86_64-pc-windows-gnu]
+> linker = "<rustup home>/toolchains/stable-x86_64-pc-windows-gnu/lib/rustlib/x86_64-pc-windows-gnu/bin/gcc-ld/ld.lld.exe"
+> rustflags = ["-C", "linker-flavor=ld", "-C", "link-self-contained=yes"]
+> ```
+
+### Build and configure
+
+```powershell
+git clone https://github.com/Calandagan/Alejandria.git
+cd Alejandria
+cargo build --release
+copy alejandria.example.toml alejandria.toml   # then edit the paths
+```
+
+Register a project by creating `datos/biblioteca/<slug>/proyecto.toml`:
+
+```toml
+nombre = "My Project"
+slug = "my-project"
+componentes = ["web", "api"]
+documentos_ficha = ["C:/code/my-project/README.md", "C:/code/my-project/AGENTS.md"]
+exclusiones = [".claude/worktrees/**"]
+
+[[ubicaciones]]
+ruta = "C:/code/my-project"
+tipo = "git"
+rama_principal = "main"
+```
+
+Then build the project's card and start the server:
+
+```powershell
+.\target\release\alejandria.exe ficha my-project   # first card, uses the scribe
+.\target\release\alejandria.exe servir             # MCP on http://127.0.0.1:8090/mcp, web UI on http://127.0.0.1:8090/
+```
+
+### Other commands
+
+| Command | What it does |
+| --- | --- |
+| `alejandria servir` | Starts the library, the HTTP server (MCP + web), the watcher and the scribe. |
+| `alejandria estado` | Shows the scribe's queue, errors, jobs waiting for the provider, and today's usage. |
+| `alejandria reintentar <id>` / `--todos` | Reopens failed scribe jobs. |
+| `alejandria ficha <slug>` | Regenerates a project's card. |
+| `alejandria reindexar` | Rebuilds the index from the library. |
+
+### Connect your agents
+
+Claude Code:
+
+```powershell
+claude mcp add --transport http --scope user alejandria http://127.0.0.1:8090/mcp
+```
+
+Codex (`~/.codex/config.toml`):
+
+```toml
+[mcp_servers.alejandria]
+url = "http://127.0.0.1:8090/mcp"
+```
+
+Antigravity (`~/.gemini/config/mcp_config.json`):
+
+```json
+{ "mcpServers": { "alejandria": { "serverUrl": "http://127.0.0.1:8090/mcp" } } }
+```
+
+Then tell your agents to use it. Add a short block to the project's `AGENTS.md` / `CLAUDE.md`:
+
+```markdown
+This project is in Alejandría (project: `my-project`). At the start of a session, call `donde_quedamos`.
+Before touching a file with history, call `historial_archivo`. At the end, call `registrar_acta`.
+```
+
+## A note on language
+
+Alejandría was written by a Spanish-speaking developer, so the code, the CLI messages, the configuration keys
+and the MCP tool names are currently in **Spanish**. This README is in English, and an English interface is
+being considered. A short glossary:
+
+| Spanish | English |
+| --- | --- |
+| acta | session record, filed by an agent |
+| cambio | change entry, written by the scribe with citations |
+| escriba | scribe, the LLM that writes change entries |
+| notario | notary, the deterministic validator of the scribe's output |
+| ficha | project card |
+| vigilante | watcher |
+| biblioteca | library |
+| ubicación | location: a checkout, worktree or folder of a project |
+| donde_quedamos | "where we left off" |
+
+## License
+
+Alejandría is free software, released under the [GNU General Public License v3.0](LICENSE).

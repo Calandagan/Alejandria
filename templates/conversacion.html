@@ -1,0 +1,22 @@
+{% extends "base.html" %}
+{% block contenido %}
+  <p><a href="/">Volver a la estantería</a></p>
+  <h1>{{ titulo }}</h1>
+  <p>Proyecto: <a href="/p/{{ slug }}">{{ proyecto }}</a></p>
+  <p>Herramienta: {{ herramienta }}</p>
+  <p>Sesión: {{ sesion }}</p>
+  {% if sin_mensajes %}
+    <p>La copia no contiene mensajes.</p>
+  {% else %}
+    <ol class="mensajes">
+      {% for mensaje in mensajes %}
+        <li>
+          <article id="{{ mensaje.ancla }}">
+            <h2>{{ mensaje.ancla }} · {{ mensaje.encabezado }}</h2>
+            <div class="cuerpo">{{ mensaje.texto }}</div>
+          </article>
+        </li>
+      {% endfor %}
+    </ol>
+  {% endif %}
+{% endblock %}

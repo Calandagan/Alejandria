@@ -1,0 +1,820 @@
+use crate::modelo::{ArchivoTocado, FuenteArchivo};
+use anyhow::{Result, anyhow, ensure};
+use chrono::{DateTime, Local, NaiveDate, NaiveTime, SecondsFormat, Utc};
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, named_params, params};
+use serde::de::{DeserializeOwned, IntoDeserializer};
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+use std::sync::{Mutex, MutexGuard};
+use std::time::Duration;
+
+const ESPERA_BLOQUEO_SQLITE: Duration = Duration::from_secs(30);
+const ESPERAS_PROVEEDOR_VISIBLES: u32 = 6;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TipoDoc {
+    Acta,
+    Cambio,
+    Ficha,
+    Conversacion,
+    DocProyecto,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DocIndexado {
+    pub id: String,
+    pub proyecto: String,
+    pub tipo: TipoDoc,
+    pub titulo: String,
+    pub cuerpo: String,
+    pub ruta: String,
+    pub fecha: String,
+    pub agente: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Consulta {
+    pub texto: String,
+    pub proyecto: Option<String>,
+    pub tipo: Option<TipoDoc>,
+    pub agente: Option<String>,
+    /// Límite inferior inclusivo en formato `AAAA-MM-DD` o RFC 3339 UTC.
+    pub desde: Option<String>,
+    /// Límite superior inclusivo en formato `AAAA-MM-DD` o RFC 3339 UTC.
+    pub hasta: Option<String>,
+    pub limite: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Resultado {
+    pub id: String,
+    pub proyecto: String,
+    pub tipo: TipoDoc,
+    pub titulo: String,
+    pub fragmento: String,
+    pub fecha: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RegistroArchivo {
+    pub cambio_id: String,
+    pub fecha: String,
+    pub fuente: FuenteArchivo,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TipoTrabajo {
+    ProcesarActa,
+    Ficha,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Trabajo {
+    pub id: i64,
+    pub tipo: TipoTrabajo,
+    pub proyecto: String,
+    pub objetivo: String,
+    pub intentos: u32,
+    pub esperas_frescura: u32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Uso {
+    pub tokens_entrada: u64,
+    pub tokens_salida: u64,
+    pub costo_usd: Option<f64>,
+}
+
+pub struct Indice {
+    conexion: Mutex<Connection>,
+}
+
+impl Indice {
+    pub fn abrir(ruta: &Path) -> Result<Self> {
+        let mut conexion = Connection::open(ruta)?;
+        // Cada componente mantiene su conexión WAL; se da margen para que terminen los commits.
+        conexion.busy_timeout(ESPERA_BLOQUEO_SQLITE)?;
+        conexion.pragma_update(None, "journal_mode", "WAL")?;
+        let transaccion = conexion.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        transaccion.execute_batch(
+            "CREATE TABLE IF NOT EXISTS documentos (
+                id TEXT PRIMARY KEY NOT NULL,
+                proyecto TEXT NOT NULL,
+                tipo TEXT NOT NULL,
+                titulo TEXT NOT NULL,
+                ruta TEXT NOT NULL,
+                fecha TEXT NOT NULL,
+                agente TEXT
+            );
+            CREATE VIRTUAL TABLE IF NOT EXISTS documentos_fts USING fts5(
+                id UNINDEXED, titulo, cuerpo, tokenize='unicode61 remove_diacritics 2'
+            );
+            CREATE TABLE IF NOT EXISTS archivos_tocados (
+                cambio_id TEXT NOT NULL,
+                proyecto TEXT NOT NULL,
+                ruta TEXT NOT NULL,
+                fuente TEXT NOT NULL,
+                fecha TEXT NOT NULL,
+                PRIMARY KEY (proyecto, ruta, cambio_id, fuente)
+            );
+            CREATE TABLE IF NOT EXISTS trabajos (
+                id INTEGER PRIMARY KEY,
+                tipo TEXT NOT NULL,
+                proyecto TEXT NOT NULL,
+                objetivo TEXT NOT NULL,
+                estado TEXT NOT NULL,
+                intentos INTEGER NOT NULL DEFAULT 0,
+                esperas_frescura INTEGER NOT NULL DEFAULT 0,
+                esperas_disponibilidad INTEGER NOT NULL DEFAULT 0,
+                disponibilidad_desde TEXT,
+                proximo_intento TEXT,
+                error TEXT,
+                tokens_entrada INTEGER,
+                tokens_salida INTEGER,
+                costo_usd REAL,
+                creado TEXT NOT NULL,
+                terminado TEXT
+            );
+            CREATE INDEX IF NOT EXISTS trabajos_estado_creado ON trabajos(estado, creado);
+            CREATE INDEX IF NOT EXISTS trabajos_terminado ON trabajos(terminado);
+            CREATE TABLE IF NOT EXISTS lecturas (
+                lector TEXT NOT NULL,
+                archivo TEXT NOT NULL,
+                mtime INTEGER NOT NULL,
+                tamano INTEGER NOT NULL,
+                PRIMARY KEY (lector, archivo)
+            );",
+        )?;
+        for (columna, definicion) in [
+            ("esperas_frescura", "INTEGER NOT NULL DEFAULT 0"),
+            ("esperas_disponibilidad", "INTEGER NOT NULL DEFAULT 0"),
+            ("disponibilidad_desde", "TEXT"),
+        ] {
+            let existe: bool = transaccion.query_row(
+                "SELECT EXISTS (SELECT 1 FROM pragma_table_info('trabajos') WHERE name = ?1)",
+                [columna],
+                |fila| fila.get(0),
+            )?;
+            if !existe {
+                transaccion.execute_batch(&format!(
+                    "ALTER TABLE trabajos ADD COLUMN {columna} {definicion};"
+                ))?;
+            }
+        }
+        let existe_uso_intentos: bool = transaccion.query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'uso_intentos')",
+            [],
+            |fila| fila.get(0),
+        )?;
+        if !existe_uso_intentos {
+            // El esquema anterior solo guardaba el consumo de trabajos terminados.
+            transaccion.execute_batch(
+                "CREATE TABLE uso_intentos (
+                    trabajo_id INTEGER REFERENCES trabajos(id) ON DELETE SET NULL,
+                    fecha TEXT NOT NULL,
+                    tokens_entrada INTEGER NOT NULL,
+                    tokens_salida INTEGER NOT NULL,
+                    costo_usd REAL
+                );
+                CREATE INDEX uso_intentos_fecha ON uso_intentos(fecha);
+                INSERT INTO uso_intentos (trabajo_id, fecha, tokens_entrada, tokens_salida, costo_usd)
+                SELECT id, terminado, COALESCE(tokens_entrada, 0), COALESCE(tokens_salida, 0), costo_usd
+                FROM trabajos WHERE terminado IS NOT NULL;",
+            )?;
+        } else {
+            migrar_uso_de_trabajos_borrados(&transaccion)?;
+        }
+        transaccion.execute(
+            "DELETE FROM trabajos AS trabajo
+             WHERE trabajo.estado = 'error' AND trabajo.tipo = 'procesar_acta'
+               AND substr(trabajo.objetivo, 1, 2) = 'A-'
+               AND EXISTS (
+                   SELECT 1 FROM documentos
+                   WHERE id = 'C-' || substr(trabajo.objetivo, 3)
+                     AND proyecto = trabajo.proyecto AND tipo = 'cambio'
+               )",
+            [],
+        )?;
+        borrar_errores_superados(&transaccion, None)?;
+        transaccion.commit()?;
+        Ok(Self {
+            conexion: Mutex::new(conexion),
+        })
+    }
+
+    fn conexion(&self) -> Result<MutexGuard<'_, Connection>> {
+        Ok(self.conexion.lock().unwrap_or_else(|error| {
+            tracing::error!("Se recuperó el mutex envenenado del índice SQLite");
+            error.into_inner()
+        }))
+    }
+
+    pub fn indexar(&self, d: &DocIndexado) -> Result<()> {
+        let mut conexion = self.conexion()?;
+        let transaccion = conexion.transaction()?;
+        let fila: i64 = transaccion.query_row(
+            "INSERT INTO documentos (id, proyecto, tipo, titulo, ruta, fecha, agente)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(id) DO UPDATE SET proyecto = excluded.proyecto, tipo = excluded.tipo,
+                 titulo = excluded.titulo, ruta = excluded.ruta, fecha = excluded.fecha,
+                 agente = excluded.agente
+             RETURNING rowid",
+            params![
+                d.id,
+                d.proyecto,
+                texto_enum(&d.tipo)?,
+                d.titulo,
+                d.ruta,
+                d.fecha,
+                d.agente,
+            ],
+            |fila| fila.get(0),
+        )?;
+        // Compartir el rowid evita recorrer FTS5 al reemplazar un documento.
+        transaccion.execute("DELETE FROM documentos_fts WHERE rowid = ?1", [fila])?;
+        transaccion.execute(
+            "INSERT INTO documentos_fts (rowid, id, titulo, cuerpo) VALUES (?1, ?2, ?3, ?4)",
+            params![fila, d.id, d.titulo, d.cuerpo],
+        )?;
+        transaccion.commit()?;
+        Ok(())
+    }
+
+    pub fn obtener(&self, id: &str) -> Result<Option<DocIndexado>> {
+        Ok(self
+            .conexion()?
+            .query_row(
+                "SELECT d.id, d.proyecto, d.tipo, d.titulo, f.cuerpo, d.ruta, d.fecha, d.agente
+                 FROM documentos AS d JOIN documentos_fts AS f ON f.rowid = d.rowid
+                 WHERE d.id = ?1",
+                [id],
+                |fila| {
+                    Ok(DocIndexado {
+                        id: fila.get(0)?,
+                        proyecto: fila.get(1)?,
+                        tipo: leer_enum(fila, 2)?,
+                        titulo: fila.get(3)?,
+                        cuerpo: fila.get(4)?,
+                        ruta: fila.get(5)?,
+                        fecha: fila.get(6)?,
+                        agente: fila.get(7)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    /// Borra los documentos, su texto en FTS5 y el historial de archivos.
+    pub fn borrar_todo(&self) -> Result<()> {
+        let mut conexion = self.conexion()?;
+        let transaccion = conexion.transaction()?;
+        transaccion.execute_batch(
+            "DELETE FROM documentos_fts;
+             DELETE FROM documentos;
+             DELETE FROM archivos_tocados;",
+        )?;
+        transaccion.commit()?;
+        Ok(())
+    }
+
+    /// Invalida las firmas de lectura de un tipo de pasada sin tocar la cola ni otros lectores.
+    pub fn borrar_lecturas(&self, lector: &str) -> Result<usize> {
+        Ok(self
+            .conexion()?
+            .execute("DELETE FROM lecturas WHERE lector = ?1", [lector])?)
+    }
+
+    pub fn buscar(&self, c: &Consulta) -> Result<Vec<Resultado>> {
+        // Las comillas se conservan dentro del término y se escapan para FTS5.
+        let terminos: Vec<_> = c
+            .texto
+            .split(|caracter: char| !caracter.is_alphanumeric() && caracter != '"')
+            .filter_map(|palabra| {
+                let letras = palabra
+                    .chars()
+                    .filter(|caracter| caracter.is_alphanumeric())
+                    .count();
+                if letras == 0 {
+                    return None;
+                }
+                let prefijo = if letras >= 3 { "*" } else { "" };
+                Some(format!("\"{}\"{prefijo}", palabra.replace('"', "\"\"")))
+            })
+            .collect();
+        if terminos.is_empty() || c.limite == 0 {
+            return Ok(Vec::new());
+        }
+
+        let tipo = c.tipo.as_ref().map(texto_enum).transpose()?;
+        let limite = i64::try_from(c.limite).unwrap_or(i64::MAX);
+        let conexion = self.conexion()?;
+        let fecha = fecha_ordenable_sql("d.fecha");
+        let desde = fecha_ordenable_sql(":desde");
+        let hasta = fecha_ordenable_sql(":hasta");
+        let mut consulta = conexion.prepare(&format!(
+            "SELECT d.id, d.proyecto, d.tipo, d.titulo,
+                    snippet(documentos_fts, 2, '[', ']', '…', 12), d.fecha
+             FROM documentos_fts JOIN documentos AS d ON d.rowid = documentos_fts.rowid
+             WHERE documentos_fts MATCH :expresion
+                AND (:proyecto IS NULL OR d.proyecto = :proyecto)
+                AND (:tipo IS NULL OR d.tipo = :tipo)
+                AND (:agente IS NULL OR d.agente = :agente)
+                AND (:desde IS NULL OR CASE WHEN length(:desde) = 10
+                    THEN substr(d.fecha, 1, 10) >= :desde ELSE {fecha} >= {desde} END)
+                AND (:hasta IS NULL OR CASE WHEN length(:hasta) = 10
+                    THEN substr(d.fecha, 1, 10) <= :hasta ELSE {fecha} <= {hasta} END)
+             ORDER BY rank, {fecha} DESC, d.id
+             LIMIT :limite",
+        ))?;
+        let mut buscar = |expresion: &str| -> Result<Vec<Resultado>> {
+            let filas = consulta.query_map(
+                named_params! {
+                    ":expresion": expresion,
+                    ":proyecto": c.proyecto,
+                    ":tipo": tipo,
+                    ":agente": c.agente,
+                    ":desde": c.desde,
+                    ":hasta": c.hasta,
+                    ":limite": limite,
+                },
+                |fila| {
+                    Ok(Resultado {
+                        id: fila.get(0)?,
+                        proyecto: fila.get(1)?,
+                        tipo: leer_enum(fila, 2)?,
+                        titulo: fila.get(3)?,
+                        fragmento: fila.get(4)?,
+                        fecha: fila.get(5)?,
+                    })
+                },
+            )?;
+            Ok(filas.collect::<rusqlite::Result<_>>()?)
+        };
+        let resultados = buscar(&terminos.join(" AND "))?;
+        if resultados.is_empty() && terminos.len() > 1 {
+            return buscar(&terminos.join(" OR "));
+        }
+        Ok(resultados)
+    }
+
+    pub fn registrar_archivos(
+        &self,
+        cambio_id: &str,
+        proyecto: &str,
+        archivos: &[ArchivoTocado],
+        fecha: &str,
+    ) -> Result<()> {
+        let mut conexion = self.conexion()?;
+        let transaccion = conexion.transaction()?;
+        {
+            let mut insertar = transaccion.prepare(
+                "INSERT INTO archivos_tocados (cambio_id, proyecto, ruta, fuente, fecha)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(proyecto, ruta, cambio_id, fuente) DO UPDATE SET fecha = excluded.fecha",
+            )?;
+            for archivo in archivos {
+                insertar.execute(params![
+                    cambio_id,
+                    proyecto,
+                    archivo.ruta,
+                    texto_enum(&archivo.fuente)?,
+                    fecha,
+                ])?;
+            }
+        }
+        transaccion.commit()?;
+        Ok(())
+    }
+
+    pub fn historial_archivo(&self, proyecto: &str, ruta: &str) -> Result<Vec<RegistroArchivo>> {
+        let conexion = self.conexion()?;
+        let fecha = fecha_ordenable_sql("fecha");
+        let mut consulta = conexion.prepare(&format!(
+            "SELECT cambio_id, fecha, fuente FROM archivos_tocados
+             WHERE proyecto = ?1 AND ruta = ?2 COLLATE NOCASE ORDER BY {fecha} DESC, cambio_id DESC, fuente",
+        ))?;
+        let filas = consulta.query_map(params![proyecto, ruta], |fila| {
+            Ok(RegistroArchivo {
+                cambio_id: fila.get(0)?,
+                fecha: fila.get(1)?,
+                fuente: leer_enum(fila, 2)?,
+            })
+        })?;
+        Ok(filas.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// El objetivo es el identificador del acta o el slug de la ficha.
+    pub fn encolar(&self, tipo: TipoTrabajo, proyecto: &str, objetivo: &str) -> Result<i64> {
+        let conexion = self.conexion()?;
+        conexion.execute(
+            "INSERT INTO trabajos (tipo, proyecto, objetivo, estado, creado)
+             VALUES (?1, ?2, ?3, 'pendiente', ?4)",
+            params![texto_enum(&tipo)?, proyecto, objetivo, fecha_utc(Utc::now())],
+        )?;
+        Ok(conexion.last_insert_rowid())
+    }
+
+    /// Crea un trabajo para un acta huérfana. Los pendientes, en curso y errores explícitos
+    /// bloquean duplicados; solo `reintentar` mueve un error de vuelta a la cola.
+    pub fn asegurar_trabajo_acta(&self, proyecto: &str, objetivo: &str) -> Result<bool> {
+        let mut conexion = self.conexion()?;
+        let transaccion = conexion.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existente: bool = transaccion.query_row(
+            "SELECT EXISTS (SELECT 1 FROM trabajos
+             WHERE tipo = 'procesar_acta' AND proyecto = ?1 AND objetivo = ?2
+               AND estado IN ('pendiente', 'en_curso', 'error'))",
+            params![proyecto, objetivo],
+            |fila| fila.get(0),
+        )?;
+        if existente {
+            transaccion.commit()?;
+            return Ok(false);
+        }
+        transaccion.execute(
+            "INSERT INTO trabajos (tipo, proyecto, objetivo, estado, creado)
+             VALUES ('procesar_acta', ?1, ?2, 'pendiente', ?3)",
+            params![proyecto, objetivo, fecha_utc(Utc::now())],
+        )?;
+        transaccion.commit()?;
+        Ok(true)
+    }
+
+    /// Reabre errores por id de acta o por id numérico de trabajo. Sin filtro, reabre todos.
+    pub fn reintentar_trabajos(&self, objetivo: Option<&str>) -> Result<usize> {
+        Ok(self.conexion()?.execute(
+            "UPDATE trabajos SET estado = 'pendiente', intentos = 0, proximo_intento = NULL,
+                 error = NULL, terminado = NULL, esperas_disponibilidad = 0, disponibilidad_desde = NULL
+             WHERE estado = 'error'
+               AND (?1 IS NULL OR objetivo = ?1 OR CAST(id AS TEXT) = ?1)",
+            [objetivo],
+        )?)
+    }
+
+    pub fn tomar_trabajo(&self, ahora: DateTime<Utc>) -> Result<Option<Trabajo>> {
+        let mut conexion = self.conexion()?;
+        let transaccion = conexion.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let trabajo = transaccion
+            .query_row(
+                "UPDATE trabajos SET estado = 'en_curso'
+                 WHERE id = (
+                    SELECT id FROM trabajos WHERE estado = 'pendiente'
+                       AND (proximo_intento IS NULL OR proximo_intento <= ?1)
+                    ORDER BY creado, id LIMIT 1
+                 )
+                 RETURNING id, tipo, proyecto, objetivo, intentos, esperas_frescura",
+                [fecha_utc(ahora)],
+                leer_trabajo,
+            )
+            .optional()?;
+        transaccion.commit()?;
+        Ok(trabajo)
+    }
+
+    /// El servidor llama a este método al arrancar, antes de procesar la cola.
+    pub fn recuperar_en_curso(&self) -> Result<usize> {
+        Ok(self.conexion()?.execute(
+            "UPDATE trabajos SET estado = 'pendiente', intentos = intentos + 1
+             WHERE estado = 'en_curso'",
+            [],
+        )?)
+    }
+
+    /// Programa otra lectura de una copia obsoleta sin consumir un intento del escriba.
+    pub fn diferir_trabajo_frescura(&self, id: i64, proximo: DateTime<Utc>) -> Result<()> {
+        let actualizados = self.conexion()?.execute(
+            "UPDATE trabajos SET estado = 'pendiente', esperas_frescura = esperas_frescura + 1,
+                 proximo_intento = ?2
+             WHERE id = ?1 AND estado = 'en_curso'",
+            params![id, fecha_utc(proximo)],
+        )?;
+        ensure!(actualizados == 1, "El trabajo {id} no está en curso");
+        Ok(())
+    }
+
+    pub fn trabajos_pendientes(&self) -> Result<usize> {
+        let cantidad: i64 = self.conexion()?.query_row(
+            "SELECT COUNT(*) FROM trabajos WHERE estado = 'pendiente'",
+            [],
+            |fila| fila.get(0),
+        )?;
+        Ok(usize::try_from(cantidad)?)
+    }
+
+    pub fn terminar_trabajo(&self, id: i64, uso: &Uso) -> Result<()> {
+        let mut conexion = self.conexion()?;
+        let transaccion = conexion.transaction()?;
+        let ahora = Utc::now();
+        let actualizados = transaccion.execute(
+            "UPDATE trabajos SET estado = 'terminado', terminado = ?2,
+                 tokens_entrada = COALESCE(tokens_entrada, 0), tokens_salida = COALESCE(tokens_salida, 0),
+                 proximo_intento = NULL, error = NULL, esperas_disponibilidad = 0,
+                 disponibilidad_desde = NULL
+             WHERE id = ?1 AND estado = 'en_curso'",
+            params![id, fecha_utc(ahora)],
+        )?;
+        ensure!(actualizados == 1, "El trabajo {id} no está en curso");
+        if uso.tokens_entrada != 0 || uso.tokens_salida != 0 || uso.costo_usd.is_some() {
+            acumular_uso(&transaccion, id, ahora, uso)?;
+        }
+        borrar_errores_superados(&transaccion, Some(id))?;
+        Ok(transaccion.commit()?)
+    }
+
+    pub(crate) fn registrar_uso(&self, id: i64, fecha: DateTime<Utc>, uso: &Uso) -> Result<()> {
+        let mut conexion = self.conexion()?;
+        let transaccion = conexion.transaction()?;
+        acumular_uso(&transaccion, id, fecha, uso)?;
+        Ok(transaccion.commit()?)
+    }
+
+    /// Toda ficha directa se registra al finalizar, sin pasar por la cola recuperable.
+    pub(crate) fn registrar_ficha_directa(
+        &self,
+        proyecto: &str,
+        inicio: DateTime<Utc>,
+        usos: &[(DateTime<Utc>, Uso)],
+        error: Option<&str>,
+    ) -> Result<()> {
+        let mut conexion = self.conexion()?;
+        let transaccion = conexion.transaction()?;
+        let estado = if error.is_some() { "error" } else { "terminado" };
+        transaccion.execute(
+            "INSERT INTO trabajos (tipo, proyecto, objetivo, estado, intentos, error, creado, terminado)
+             VALUES (?1, ?2, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                texto_enum(&TipoTrabajo::Ficha)?,
+                proyecto,
+                estado,
+                i64::from(error.is_some()),
+                error,
+                fecha_utc(inicio),
+                fecha_utc(Utc::now()),
+            ],
+        )?;
+        let id = transaccion.last_insert_rowid();
+        for (fecha, uso) in usos {
+            acumular_uso(&transaccion, id, *fecha, uso)?;
+        }
+        if error.is_none() {
+            borrar_errores_superados(&transaccion, Some(id))?;
+        }
+        Ok(transaccion.commit()?)
+    }
+
+    pub fn fallar_trabajo(&self, id: i64, error: &str, proximo: Option<DateTime<Utc>>) -> Result<()> {
+        let estado = if proximo.is_some() { "pendiente" } else { "error" };
+        let actualizados = self.conexion()?.execute(
+            "UPDATE trabajos SET estado = ?2, intentos = intentos + 1, error = ?3,
+                 proximo_intento = ?4, esperas_disponibilidad = 0, disponibilidad_desde = NULL,
+                 terminado = ?5
+             WHERE id = ?1 AND estado = 'en_curso'",
+            params![
+                id, estado, error, proximo.map(fecha_utc),
+                proximo.is_none().then(|| fecha_utc(Utc::now())),
+            ],
+        )?;
+        ensure!(actualizados == 1, "El trabajo {id} no está en curso");
+        Ok(())
+    }
+
+    pub(crate) fn diferir_trabajo_disponibilidad(
+        &self,
+        id: i64,
+        error: &str,
+        ahora: DateTime<Utc>,
+        proximo: DateTime<Utc>,
+    ) -> Result<()> {
+        let actualizados = self.conexion()?.execute(
+            "UPDATE trabajos SET estado = 'pendiente', error = ?2, proximo_intento = ?3,
+                 esperas_disponibilidad = esperas_disponibilidad + 1,
+                 disponibilidad_desde = COALESCE(disponibilidad_desde, ?4)
+             WHERE id = ?1 AND estado = 'en_curso'",
+            params![id, error, fecha_utc(proximo), fecha_utc(ahora)],
+        )?;
+        ensure!(actualizados == 1, "El trabajo {id} no está en curso");
+        Ok(())
+    }
+
+    pub(crate) fn trabajos_esperando_proveedor(
+        &self,
+        proyecto: &str,
+    ) -> Result<Vec<(String, String, String)>> {
+        let conexion = self.conexion()?;
+        let mut consulta = conexion.prepare(
+            "SELECT objetivo, disponibilidad_desde, error FROM trabajos
+             WHERE estado = 'pendiente' AND esperas_disponibilidad >= ?1 AND proyecto = ?2
+             ORDER BY disponibilidad_desde, id",
+        )?;
+        let filas = consulta.query_map(params![ESPERAS_PROVEEDOR_VISIBLES, proyecto], |fila| {
+            Ok((fila.get(0)?, fila.get(1)?, fila.get(2)?))
+        })?;
+        Ok(filas.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn cantidad_trabajos_esperando_proveedor(&self) -> Result<usize> {
+        let cantidad: i64 = self.conexion()?.query_row(
+            "SELECT count(*) FROM trabajos WHERE estado = 'pendiente' AND esperas_disponibilidad >= ?1",
+            [ESPERAS_PROVEEDOR_VISIBLES],
+            |fila| fila.get(0),
+        )?;
+        Ok(usize::try_from(cantidad)?)
+    }
+
+    pub fn trabajos_con_error(&self, proyecto: Option<&str>) -> Result<Vec<(Trabajo, String)>> {
+        let conexion = self.conexion()?;
+        let mut consulta = conexion.prepare(
+            "SELECT id, tipo, proyecto, objetivo, intentos, esperas_frescura, error FROM trabajos
+             WHERE estado = 'error' AND (?1 IS NULL OR proyecto = ?1)
+             ORDER BY creado, id",
+        )?;
+        let filas = consulta.query_map([proyecto], |fila| Ok((leer_trabajo(fila)?, fila.get(6)?)))?;
+        Ok(filas.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn uso_del_dia(&self, dia: NaiveDate) -> Result<Uso> {
+        let siguiente = dia.succ_opt().ok_or_else(|| anyhow!("No se puede calcular el día siguiente a {dia}"))?;
+        let inicio = dia
+            .and_time(NaiveTime::MIN)
+            .and_local_timezone(Local)
+            .earliest()
+            .ok_or_else(|| anyhow!("No se pudo resolver la medianoche local de {dia}"))?
+            .with_timezone(&Utc);
+        let fin = siguiente
+            .and_time(NaiveTime::MIN)
+            .and_local_timezone(Local)
+            .earliest()
+            .ok_or_else(|| anyhow!("No se pudo resolver la medianoche local de {siguiente}"))?
+            .with_timezone(&Utc);
+        let (tokens_entrada, tokens_salida, costo_usd): (i64, i64, Option<f64>) =
+            self.conexion()?.query_row(
+                "SELECT COALESCE(SUM(tokens_entrada), 0), COALESCE(SUM(tokens_salida), 0), SUM(costo_usd)
+                 FROM uso_intentos WHERE fecha >= ?1 AND fecha < ?2",
+                params![fecha_utc(inicio), fecha_utc(fin)],
+                |fila| Ok((fila.get(0)?, fila.get(1)?, fila.get(2)?)),
+            )?;
+        Ok(Uso {
+            tokens_entrada: u64::try_from(tokens_entrada)?,
+            tokens_salida: u64::try_from(tokens_salida)?,
+            costo_usd,
+        })
+    }
+
+    pub fn lectura(&self, lector: &str, archivo: &str) -> Result<Option<(i64, i64)>> {
+        Ok(self
+            .conexion()?
+            .query_row(
+                "SELECT mtime, tamano FROM lecturas WHERE lector = ?1 AND archivo = ?2",
+                params![lector, archivo],
+                |fila| Ok((fila.get(0)?, fila.get(1)?)),
+            )
+            .optional()?)
+    }
+
+    pub fn guardar_lectura(&self, lector: &str, archivo: &str, mtime: i64, tamano: i64) -> Result<()> {
+        self.conexion()?.execute(
+            "INSERT INTO lecturas (lector, archivo, mtime, tamano) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(lector, archivo) DO UPDATE SET mtime = excluded.mtime, tamano = excluded.tamano",
+            params![lector, archivo, mtime, tamano],
+        )?;
+        Ok(())
+    }
+}
+
+fn migrar_uso_de_trabajos_borrados(transaccion: &Transaction<'_>) -> Result<()> {
+    let clave_antigua: bool = transaccion.query_row(
+        "SELECT EXISTS (
+             SELECT 1 FROM pragma_foreign_key_list('uso_intentos')
+             WHERE \"table\" = 'trabajos' AND on_delete != 'SET NULL'
+         )",
+        [],
+        |fila| fila.get(0),
+    )?;
+    if clave_antigua {
+        // El consumo sigue formando parte del límite diario después de borrar el trabajo.
+        transaccion.execute_batch(
+            "ALTER TABLE uso_intentos RENAME TO uso_intentos_anterior;
+             CREATE TABLE uso_intentos (
+                 trabajo_id INTEGER REFERENCES trabajos(id) ON DELETE SET NULL,
+                 fecha TEXT NOT NULL,
+                 tokens_entrada INTEGER NOT NULL,
+                 tokens_salida INTEGER NOT NULL,
+                 costo_usd REAL
+             );
+             INSERT INTO uso_intentos
+             SELECT trabajos.id, uso.fecha, uso.tokens_entrada, uso.tokens_salida, uso.costo_usd
+             FROM uso_intentos_anterior AS uso LEFT JOIN trabajos ON trabajos.id = uso.trabajo_id;
+             DROP TABLE uso_intentos_anterior;
+             CREATE INDEX uso_intentos_fecha ON uso_intentos(fecha);",
+        )?;
+    }
+    Ok(())
+}
+
+fn borrar_errores_superados(transaccion: &Transaction<'_>, id_exito: Option<i64>) -> Result<()> {
+    let fallo = fecha_ordenable_sql("error.terminado");
+    let exito = fecha_ordenable_sql("exito.terminado");
+    let creado_error = fecha_ordenable_sql("error.creado");
+    let creado_exito = fecha_ordenable_sql("exito.creado");
+    // Para errores antiguos de cola sin fecha de cierre, se usa el orden de creación
+    // registrado. Si el éxito ya podía estar en curso, no se infiere qué resultado llegó primero.
+    transaccion.execute(
+        &format!(
+            "DELETE FROM trabajos AS error WHERE error.estado = 'error' AND EXISTS (
+                 SELECT 1 FROM trabajos AS exito
+                 WHERE exito.estado = 'terminado' AND exito.tipo = error.tipo
+                   AND exito.proyecto = error.proyecto AND exito.objetivo = error.objetivo
+                   AND ((?1 IS NULL AND error.tipo = 'ficha') OR exito.id = ?1)
+                   AND CASE
+                       WHEN error.terminado IS NOT NULL THEN {fallo} < {exito}
+                            OR (?1 IS NOT NULL AND {fallo} = {exito})
+                       WHEN ?1 IS NOT NULL THEN 1
+                       ELSE error.id < exito.id AND {creado_error} < {creado_exito}
+                   END
+             )"
+        ),
+        [id_exito],
+    )?;
+    Ok(())
+}
+
+fn acumular_uso(transaccion: &Transaction<'_>, id: i64, fecha: DateTime<Utc>, uso: &Uso) -> Result<()> {
+    let entrada = i64::try_from(uso.tokens_entrada)?;
+    let salida = i64::try_from(uso.tokens_salida)?;
+    let actualizados = transaccion.execute(
+        "UPDATE trabajos SET tokens_entrada = COALESCE(tokens_entrada, 0) + ?2,
+             tokens_salida = COALESCE(tokens_salida, 0) + ?3,
+             costo_usd = CASE WHEN ?4 IS NULL THEN costo_usd ELSE COALESCE(costo_usd, 0) + ?4 END
+         WHERE id = ?1",
+        params![id, entrada, salida, uso.costo_usd],
+    )?;
+    ensure!(actualizados == 1, "No existe el trabajo {id} para registrar su uso");
+    transaccion.execute(
+        "INSERT INTO uso_intentos (trabajo_id, fecha, tokens_entrada, tokens_salida, costo_usd)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![id, fecha_utc(fecha), entrada, salida, uso.costo_usd],
+    )?;
+    Ok(())
+}
+
+fn fecha_utc(fecha: DateTime<Utc>) -> String {
+    fecha.to_rfc3339_opts(SecondsFormat::Nanos, true)
+}
+
+fn fecha_ordenable_sql(campo: &str) -> String {
+    // Para comparar fechas UTC, se omite el sufijo y se igualan las fracciones equivalentes.
+    format!(
+        "upper(substr({campo}, 1, 19)) ||
+         rtrim(replace(substr(upper({campo}), 20), '+00:00', ''), 'Z0.')"
+    )
+}
+
+fn texto_enum(valor: &impl Serialize) -> Result<String> {
+    let serde_json::Value::String(texto) = serde_json::to_value(valor)? else {
+        return Err(anyhow!("El valor del índice debe ser un nombre"));
+    };
+    Ok(texto)
+}
+
+fn leer_enum<T: DeserializeOwned>(fila: &Row<'_>, columna: usize) -> rusqlite::Result<T> {
+    let texto: String = fila.get(columna)?;
+    T::deserialize(texto.into_deserializer()).map_err(|error: serde::de::value::Error| {
+        rusqlite::Error::FromSqlConversionFailure(
+            columna,
+            rusqlite::types::Type::Text,
+            Box::new(error),
+        )
+    })
+}
+
+fn leer_trabajo(fila: &Row<'_>) -> rusqlite::Result<Trabajo> {
+    Ok(Trabajo {
+        id: fila.get(0)?,
+        tipo: leer_enum(fila, 1)?,
+        proyecto: fila.get(2)?,
+        objetivo: fila.get(3)?,
+        intentos: fila.get(4)?,
+        esperas_frescura: fila.get(5)?,
+    })
+}
+
+#[cfg(test)]
+mod pruebas_mutex {
+    use super::*;
+
+    #[test]
+    fn indice_se_recupera_de_un_mutex_envenenado() {
+        let dir = tempfile::tempdir().unwrap();
+        let indice = Indice::abrir(&dir.path().join("indice.db")).unwrap();
+        std::thread::scope(|hilos| {
+            let h = hilos.spawn(|| {
+                let _guardia = indice.conexion.lock().unwrap();
+                panic!("envenenar mutex de prueba");
+            });
+            let _ = h.join();
+        });
+
+        assert_eq!(indice.trabajos_pendientes().unwrap(), 0);
+    }
+}

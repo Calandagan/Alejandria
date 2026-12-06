@@ -1,0 +1,174 @@
+:root {
+  color-scheme: light;
+  font-size: 112.5%;
+  line-height: 1.6;
+  color: #111;
+  background: #fdfdfb;
+  font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  min-width: 0;
+  max-width: 72rem;
+  margin: 0 auto;
+  padding: 0 1.25rem;
+  color: #111;
+  background: #fdfdfb;
+  overflow-wrap: anywhere;
+}
+
+a {
+  color: #003366;
+  text-decoration: underline;
+  text-underline-offset: 0.14em;
+}
+
+a:hover {
+  color: #111;
+  text-decoration-thickness: 0.16em;
+}
+
+:focus-visible {
+  outline: 3px solid #003366;
+  outline-offset: 3px;
+}
+
+.saltar {
+  position: absolute;
+  top: 0.5rem;
+  left: 0.5rem;
+  z-index: 2;
+  padding: 0.5rem 0.75rem;
+  background: #fdfdfb;
+  transform: translateY(-160%);
+}
+
+.saltar:focus {
+  transform: translateY(0);
+}
+
+.cabecera {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem 2rem;
+  padding: 1rem 0;
+  border-bottom: 2px solid #555;
+}
+
+.marca {
+  font-size: 1.3rem;
+  font-weight: 700;
+}
+
+nav {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 1rem;
+}
+
+main {
+  min-height: 65vh;
+  padding: 1.5rem 0 3rem;
+}
+
+section,
+article {
+  margin: 1.5rem 0;
+}
+
+article {
+  padding: 1rem;
+  border: 1px solid #777;
+  border-radius: 0.35rem;
+}
+
+.lista-proyectos,
+.linea-tiempo,
+.mensajes,
+.resultados {
+  padding-left: 1.75rem;
+}
+
+.filtros,
+.busqueda {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr));
+  align-items: end;
+  gap: 1rem;
+  padding: 1rem;
+  border: 1px solid #777;
+  border-radius: 0.35rem;
+}
+
+label {
+  display: grid;
+  gap: 0.3rem;
+  font-weight: 600;
+}
+
+input,
+select,
+button {
+  min-width: 0;
+  max-width: 100%;
+  min-height: 2.75rem;
+  padding: 0.45rem 0.6rem;
+  border: 2px solid #555;
+  border-radius: 0.25rem;
+  color: #111;
+  background: #fdfdfb;
+  font: inherit;
+}
+
+button {
+  width: fit-content;
+  cursor: pointer;
+  font-weight: 700;
+}
+
+.estado {
+  width: fit-content;
+  padding: 0.15rem 0.55rem;
+  border: 2px solid #555;
+  border-radius: 0.25rem;
+  font-weight: 700;
+}
+
+.cuerpo,
+.texto {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+pre.cuerpo {
+  margin: 0;
+  padding: 1rem;
+  overflow-x: auto;
+  border: 1px solid #777;
+  border-radius: 0.35rem;
+  color: #111;
+  background: #fdfdfb;
+  font: inherit;
+}
+
+footer {
+  padding: 1rem 0;
+  border-top: 2px solid #555;
+}
+
+@media (max-width: 36rem) {
+  body {
+    padding: 0 0.8rem;
+  }
+
+  .filtros,
+  .busqueda {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

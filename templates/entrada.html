@@ -1,0 +1,57 @@
+{% extends "base.html" %}
+{% block contenido %}
+  <p><a href="/p/{{ slug }}">Volver al proyecto</a></p>
+  <h1>{{ titulo }}</h1>
+  <p>{{ tipo }} · {{ id }}</p>
+  <p>Fecha: {{ fecha }}</p>
+  <p>Agente: {{ agente }}</p>
+
+  <section>
+    <h2>Qué se hizo</h2>
+    <div class="cuerpo">{{ que_hice }}</div>
+  </section>
+  <section>
+    <h2>Por qué</h2>
+    <div class="cuerpo">{{ por_que }}</div>
+  </section>
+  <section>
+    <h2>Verificación</h2>
+    <div class="cuerpo">{{ verificacion }}</div>
+  </section>
+  <section>
+    <h2>Pendiente</h2>
+    <div class="cuerpo">{{ pendiente }}</div>
+  </section>
+  <section>
+    <h2>Archivos</h2>
+    <div class="cuerpo">{{ archivos }}</div>
+  </section>
+  {% if !ideas.is_empty() %}
+    <section>
+      <h2>Ideas</h2>
+      <div class="cuerpo">{{ ideas }}</div>
+    </section>
+  {% endif %}
+  {% if !cuerpo.is_empty() %}
+    <section>
+      <h2>Detalle</h2>
+      <pre class="cuerpo">{{ cuerpo }}</pre>
+    </section>
+  {% endif %}
+  {% if !fuentes.is_empty() %}
+    <section>
+      <h2>Fuentes</h2>
+      <ul>
+        {% for fuente in fuentes %}
+          <li>
+            {% if fuente.vinculada %}
+              <a href="{{ fuente.enlace }}">{{ fuente.texto }}</a>
+            {% else %}
+              <span class="texto">{{ fuente.texto }}</span>
+            {% endif %}
+          </li>
+        {% endfor %}
+      </ul>
+    </section>
+  {% endif %}
+{% endblock %}

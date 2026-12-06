@@ -1,0 +1,102 @@
+{% extends "base.html" %}
+{% block contenido %}
+  <p><a href="/">Volver a la estantería</a></p>
+  <h1>{{ titulo }}</h1>
+  <p>Slug: {{ slug }}</p>
+
+  <section aria-labelledby="donde-titulo">
+    <h2 id="donde-titulo">Dónde quedamos</h2>
+    <h3>Ficha</h3>
+    <ul>
+      {% for linea in ficha %}<li class="texto">{{ linea }}</li>{% else %}<li>Sin ficha todavía.</li>{% endfor %}
+    </ul>
+    <h3>Últimos cambios</h3>
+    <ul>
+      {% for reciente in recientes %}
+        <li>
+          <a href="/e/{{ slug }}/{{ reciente.entrada.id }}">{{ reciente.entrada.titulo }}</a>
+          {% for (nombre, valor) in reciente.campos %}
+            <div>{{ nombre }}: {{ valor }}</div>
+          {% endfor %}
+        </li>
+      {% else %}
+        <li>Sin cambios registrados.</li>
+      {% endfor %}
+      {% if resumen.cambios_omitidos > 0 %}
+        <li>Cambios más antiguos omitidos por el tamaño: {{ resumen.cambios_omitidos }}.</li>
+      {% endif %}
+    </ul>
+    <h3>Pendiente</h3>
+    <ul>
+      {% for pendiente in pendientes %}
+        <li>{{ pendiente }}</li>
+      {% else %}
+        <li>Nada pendiente en los últimos cambios.</li>
+      {% endfor %}
+    </ul>
+    <h3>Ideas</h3>
+    <ul>
+      {% for idea in ideas %}
+        <li>{{ idea }}</li>
+      {% else %}
+        <li>Sin ideas en los últimos cambios.</li>
+      {% endfor %}
+      {% if resumen.ideas_omitidas > 0 %}
+        <li>Ideas más antiguas omitidas por el tamaño: {{ resumen.ideas_omitidas }}.</li>
+      {% endif %}
+    </ul>
+    <h3>Avisos</h3>
+    <ul>
+      {% if resumen.avisos_omitidos > 0 %}
+        <li>Avisos más antiguos omitidos: {{ resumen.avisos_omitidos }}.</li>
+      {% endif %}
+      {% for aviso in avisos %}
+        <li>{{ aviso }}</li>
+      {% else %}
+        <li>Sin errores del escriba.</li>
+      {% endfor %}
+    </ul>
+  </section>
+
+  <section aria-labelledby="filtros-titulo">
+    <h2 id="filtros-titulo">Filtrar la línea de tiempo</h2>
+    <form method="get" action="/p/{{ slug }}" class="filtros">
+      <label>Agente <input type="search" name="agente" value="{{ filtros.agente }}"></label>
+      <label>Componente <input type="search" name="componente" value="{{ filtros.componente }}"></label>
+      <label>Origen <input type="search" name="origen" value="{{ filtros.origen }}"></label>
+      <label>Verificación <input type="search" name="verificacion" value="{{ filtros.verificacion }}"></label>
+      <label>Desde <input type="date" name="desde" value="{{ filtros.desde }}"></label>
+      <label>Hasta <input type="date" name="hasta" value="{{ filtros.hasta }}"></label>
+      <button type="submit">Aplicar filtros</button>
+      <a href="/p/{{ slug }}">Quitar filtros</a>
+    </form>
+  </section>
+
+  <section aria-labelledby="linea-titulo">
+    <h2 id="linea-titulo">Línea de tiempo</h2>
+    {% if sin_entradas %}
+      <p>No hay entradas que coincidan con estos filtros.</p>
+    {% else %}
+      <ol class="linea-tiempo">
+        {% for vista in entradas %}
+          {% let entrada = vista.entrada %}
+          <li>
+            <article>
+              <h3><a href="/e/{{ slug }}/{{ entrada.id }}">{{ entrada.titulo }} · {{ vista.fecha }}</a></h3>
+              {% if entrada.pendiente_de_procesar %}<p class="estado">Pendiente de procesar</p>{% endif %}
+              <p>Identificador: {{ entrada.id }}</p>
+              <p>Agente: {{ entrada.agente }}</p>
+              <p>Componentes: {{ vista.componentes }}</p>
+              <p>Origen: {{ entrada.origen }}</p>
+              {% if entrada.pendiente_de_procesar %}
+                <p>Qué hizo: <span class="texto">{{ entrada.que_hice }}</span></p>
+                <p>Por qué: <span class="texto">{{ entrada.por_que }}</span></p>
+              {% endif %}
+              <p>Verificación: <span class="texto">{{ entrada.verificacion }}</span></p>
+            </article>
+          </li>
+        {% endfor %}
+      </ol>
+    {% endif %}
+  </section>
+{% endblock %}

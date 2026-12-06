@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{ titulo }} · Alejandría</title>
+  <link rel="stylesheet" href="/estilo.css">
+</head>
+<body>
+  <a class="saltar" href="#contenido">Saltar al contenido</a>
+  <header class="cabecera">
+    <a class="marca" href="/">Alejandría</a>
+    <nav aria-label="Navegación principal">
+      <a href="/">Estantería</a>
+      <a href="/buscar">Buscar</a>
+    </nav>
+  </header>
+  <main id="contenido">
+    {% block contenido %}{% endblock %}
+  </main>
+  <footer><p>Biblioteca local de proyectos</p></footer>
+</body>
+</html>

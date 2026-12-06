@@ -1,0 +1,70 @@
+# Alejandría configuration example.
+# Copy this file to `alejandria.toml` (it is git-ignored) and adapt the paths to your machine.
+# Keys are in Spanish, like the rest of the code. Relative paths are resolved against the folder
+# that holds this file; `~/` means your home folder.
+
+[servidor]
+# The server only listens on loopback. Agents connect to http://127.0.0.1:8090/mcp.
+direccion = "127.0.0.1:8090"
+
+[rutas]
+# Where the library (Markdown + git), the SQLite index, the scribe's work folder and the logs live.
+datos = "datos"
+
+[vigilante]
+# How often the watcher copies agent conversations and re-reads project documents.
+intervalo_conversaciones_seg = 60
+intervalo_documentos_min = 360
+# Codex sessions are read from the last N days of ~/.codex/sessions/YYYY/MM/DD.
+dias_codex = 3
+
+[fuentes]
+# Conversation transcripts that the watcher copies (read-only).
+claude_code = "~/.claude/projects"
+codex = "~/.codex/sessions"
+
+[exclusiones]
+# Files that are never read, copied or indexed. Add your own secret folders here.
+patrones = [
+    "**/.env*",
+    "**/.dev.vars",
+    "**/*.key",
+    "**/*.pem",
+    "**/*.pfx",
+    "**/*.snk",
+    "**/*private*key*",
+    "**/runtime/**",
+    "**/.git/**",
+    "**/node_modules/**",
+    # `.venv*` covers `.venv`, `.venv-build`, etc.; `site-packages` covers the installed
+    # libraries of any virtual environment, whatever its name.
+    "**/.venv*/**",
+    "**/site-packages/**",
+    "**/target/**",
+    "**/bin/**",
+    "**/obj/**",
+    # Agent credential files.
+    "~/.local/share/opencode/auth.json",
+    "~/.local/share/opencode/mcp-auth.json",
+    "~/.codex/auth.json",
+    "~/.claude/.credentials.json",
+]
+# Commands that count as test runs when the watcher reads a conversation. A pattern that starts
+# with `^` must match at the command position.
+patrones_pruebas = ["cargo test", "unittest", "npm test", "dotnet test", "Invoke-Pester", 'node\s+--test', 'npm\s+run\s+test', 'npm\s+--prefix(?:\s+\S+)?\s+test', 'pnpm\s+test', '^(?:(?:npx|pnpm(?:\s+(?:exec|dlx))?|yarn|bunx|(?:uv|poetry)\s+run|(?:python3?(?:\.exe)?|py(?:\s+-3(?:\.\d+)?)?)\s+-m)\s+)?(?:vitest|pytest)(?:\s|$)']
+
+# The scribe: a command-line model that turns each session record into a cited change entry.
+# This example uses Claude Code in print mode with a small model, without tools, without other MCP
+# servers and without saving sessions: the model only writes. Remove this section to run without
+# a scribe; session records stay visible as "pending".
+[escriba]
+programa = "claude"
+argumentos = ["-p", "--model", "haiku", "--output-format", "json", "--no-session-persistence", "--strict-mcp-config", "--tools", ""]
+formato = "claude_json"
+# Optional: give the scribe its own login, separate from your everyday Claude Code session.
+# Use an absolute path: the process runs inside `carpeta_trabajo`.
+# entorno = { CLAUDE_CONFIG_DIR = "C:/path/to/alejandria/claude-config" }
+carpeta_trabajo = "datos/escriba/trabajo"
+limite_seg = 300
+# Daily token cap for the scribe (input + output).
+tope_tokens_diario = 2000000
