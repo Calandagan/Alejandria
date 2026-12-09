@@ -2380,7 +2380,8 @@ fn r7_la_verificacion_empieza_por_la_corrida_mas_reciente() {
     assert_eq!(pruebas[1].resultado, ResultadoPrueba::Fallo);
     let resumen = donde_quedamos(&estado_resumen(&entorno), PROYECTO).unwrap();
     let verificacion = resumen.lines().find(|linea| linea.starts_with(&format!("- {}", cambio.id))).unwrap();
-    assert!(verificacion.contains("pruebas: pasó: pytest tests/test_b.py"), "{verificacion}");
+    assert!(verificacion.contains("pruebas: 1 pasó, 1 falló"), "{verificacion}");
+    assert!(resumen.lines().any(|linea| linea.contains("pasó: test_b.py")), "{resumen}");
 }
 
 #[test]

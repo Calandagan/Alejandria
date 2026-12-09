@@ -111,7 +111,7 @@ The tool names are in Spanish (see [A note on language](#a-note-on-language)).
 | Tool | What it does |
 | --- | --- |
 | `proyectos` | Lists the registered projects with the first line of each card. |
-| `donde_quedamos(proyecto)` | "Where we left off". Returns the card, the components that have a page, the last changes (who, what, why, where, what was tested), pending items, ideas (from recent sessions, plus the latest half-finished ones) and warnings, under a fixed size budget. Entries that were rebuilt from history are marked `(reconstruido)`. |
+| `donde_quedamos(proyecto)` | "Where we left off". Returns the card, the components that have a page, the last changes (who, what, why, where, what was tested), pending items, ideas (from recent sessions, plus the latest half-finished ones) and warnings, under a fixed size budget. Entries that were rebuilt from history are marked `(reconstruido)`. Verification is shown as a one-line count summary, followed by at most ten short detail lines per entry (test file names only, with their source); further checks are summarized with the entry's path. |
 | `registrar_acta(...)` | Files a session record: `proyecto`, `modelo`, `carpeta`, `que_hice`, `por_que`, `verificacion`, `pendiente`, and optionally `archivos`, `ideas` and `sesion`. The record is secret-filtered and queued for the scribe. |
 | `buscar(consulta, ...)` | Keyword search over session records, change entries, cards, conversations and documents. |
 | `leer(id_o_ruta, nivel)` | Reads an entry as a summary, in full, or with its sources. Takes ids such as `C-…`, `A-…`, `I-…` (idea), `D-…` (decision), `COMP:<slug>:<component>`, `FICHA:<slug>`, `conv:<tool>:<session>#m<n>` and `doc:<path>`. |

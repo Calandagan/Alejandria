@@ -8,7 +8,8 @@ use axum::response::Response;
 use crate::indice::{DocIndexado, TipoDoc};
 use crate::modelo::{Acta, Cambio, id_cambio_de_acta};
 use crate::servicio::herramientas::{
-    Estado, agente_visible, estado_conversacion, texto_verificacion, titulo_de_acta,
+    Estado, agente_visible, detalle_verificacion, estado_conversacion, resumen_verificacion,
+    titulo_de_acta,
 };
 
 use super::comun::{
@@ -18,6 +19,15 @@ use super::comun::{
 /// Una fuente citada, con su enlace cuando apunta a un mensaje de una conversación.
 pub(super) struct FuenteVista {
     pub(super) texto: String,
+    pub(super) enlace: String,
+    pub(super) vinculada: bool,
+}
+
+/// Una línea del detalle de la verificación: su texto y su fuente, enlazada si la fuente ya
+/// sabe enlazarse (un mensaje de una conversación).
+pub(super) struct DetalleVerificacionVista {
+    pub(super) texto: String,
+    pub(super) fuente: String,
     pub(super) enlace: String,
     pub(super) vinculada: bool,
 }
@@ -46,6 +56,7 @@ struct EntradaTemplate {
     que_hice: String,
     por_que: String,
     verificacion: String,
+    verificacion_detalle: Vec<DetalleVerificacionVista>,
     conversacion: &'static str,
     pendiente: String,
     archivos: String,
@@ -117,6 +128,7 @@ fn vista_de_acta(acta: &Acta, slug: &str) -> EntradaTemplate {
         que_hice: acta.que_hice.clone(),
         por_que: valor_o_mensaje(&acta.por_que, "No se registró un motivo adicional."),
         verificacion: valor_o_mensaje(&acta.verificacion_declarada, "Sin verificación registrada."),
+        verificacion_detalle: Vec::new(),
         conversacion: "",
         pendiente: valor_o_mensaje(&acta.pendiente, "No hay pendientes registrados."),
         archivos: valor_o_mensaje(&acta.archivos_declarados.join("\n"), "Sin archivos declarados."),
@@ -146,7 +158,7 @@ fn vista_de_cambio(
     ideas: String,
     acta: Option<&Acta>,
 ) -> EntradaTemplate {
-    let verificacion = texto_verificacion(cambio);
+    let verificacion = resumen_verificacion(&cambio.verificacion);
     EntradaTemplate {
         titulo: cambio.titulo.clone(),
         slug: slug.into(),
@@ -159,6 +171,18 @@ fn vista_de_cambio(
             .map(|acta| valor_o_mensaje(&acta.por_que, "No se registró un motivo adicional."))
             .unwrap_or_else(|| "No aplica para esta entrada.".into()),
         verificacion: valor_o_mensaje(&verificacion, "Sin verificación registrada."),
+        verificacion_detalle: detalle_verificacion(&cambio.verificacion.pruebas)
+            .into_iter()
+            .map(|linea| {
+                let fuente = fuente_vista(&linea.fuente);
+                DetalleVerificacionVista {
+                    texto: linea.texto,
+                    fuente: linea.fuente,
+                    enlace: fuente.enlace,
+                    vinculada: fuente.vinculada,
+                }
+            })
+            .collect(),
         conversacion: estado_conversacion(
             cambio.conversacion_no_identificada, cambio.conversacion_pudo_quedar_incompleta,
         ),
@@ -193,6 +217,7 @@ fn vista_de_documento(documento: &DocIndexado, slug: &str) -> EntradaTemplate {
         que_hice: documento.titulo.clone(),
         por_que: "No aplica a un documento de proyecto.".into(),
         verificacion: "No aplica a un documento de proyecto.".into(),
+        verificacion_detalle: Vec::new(),
         conversacion: "",
         pendiente: "Sin pendientes asociados.".into(),
         archivos: documento.ruta.clone(),

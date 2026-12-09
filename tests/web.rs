@@ -507,14 +507,59 @@ async fn cambio_muestra_las_ideas_de_su_acta_y_el_resumen_compartido() {
     assert_eq!(estado, 200);
     assert!(html.contains("<h2>Ideas</h2>"));
     assert!(html.contains("Medir el próximo arranque"));
-    let resumen = "pasó: cargo test --test web (Una prueba correcta)";
-    assert!(html.contains(resumen));
+    assert!(html.contains("1 pasó"), "{html}");
+    assert!(html.contains("pasó: cargo test --test web (Una prueba correcta)"), "{html}");
     assert!(html.contains("Revisión del launcher"));
     assert!(html.contains("Mantener el contexto"));
     let (_, html) = banco.get("/p/atlas").await;
-    assert!(seccion(&html, "linea-titulo").contains(resumen));
-    assert!(seccion(&html, "linea-titulo")
+    let linea = seccion(&html, "linea-titulo");
+    assert!(linea.contains("Verificación: <span class=\"texto\">1 pasó</span>"), "{linea}");
+    assert!(!linea.contains("cargo test --test web"), "{linea}");
+    assert!(linea
         .contains("Por qué: <span class=\"texto\">Mantener el contexto</span>"));
+}
+
+#[tokio::test]
+async fn entrada_muestra_resumen_y_detalle_plegado_con_la_fuente_enlazada() {
+    let banco = Banco::nuevo();
+    let id = "C-20261205-120000-a001";
+    let mut cambio = cambio(id, "codex", "Cambio con pruebas", "commit:1234");
+    cambio.verificacion.pruebas = vec![
+        Prueba {
+            que: r"pytest tests\test_alpha.py tests/test_beta.py".into(),
+            donde: "Local".into(),
+            resultado: ResultadoPrueba::Paso,
+            evidencia: "conv:codex:s1#m3".into(),
+        },
+        Prueba {
+            que: "Comprobación manual genérica del menú".into(),
+            donde: "Local".into(),
+            resultado: ResultadoPrueba::NoConcluyente,
+            evidencia: "acta:A-20261205-120000-a001 (declarado, sin evidencia)".into(),
+        },
+    ];
+    banco.estado.biblioteca.guardar_cambio(&cambio, "Detalle", "escriba").unwrap();
+
+    let (estado, html) = banco.get(&format!("/e/atlas/{id}")).await;
+
+    assert_eq!(estado, 200);
+    assert!(html.contains("<h2>Verificación</h2>"), "{html}");
+    assert!(html.contains("1 pasó, 1 sin conclusión"), "{html}");
+    assert!(html.contains("<details>"), "{html}");
+    assert!(html.contains("<summary>ver detalle</summary>"), "{html}");
+    assert!(html.contains("pasó: test_alpha.py, test_beta.py"), "{html}");
+    assert!(html.contains("href=\"/c/codex/s1#m3\">conv:codex:s1#m3</a>"), "{html}");
+    assert!(
+        html.contains("declarado por el agente, sin evidencia: Comprobación manual genérica del menú (acta:A-20261205-120000-a001)"),
+        "{html}"
+    );
+    assert!(!html.contains(r"tests\test_alpha"), "{html}");
+    assert!(!html.contains("pytest tests"), "{html}");
+
+    let (_, html) = banco.get("/p/atlas").await;
+    let linea = seccion(&html, "linea-titulo");
+    assert!(linea.contains("Verificación: <span class=\"texto\">1 pasó, 1 sin conclusión</span>"), "{linea}");
+    assert!(!linea.contains("test_alpha"), "{linea}");
 }
 
 #[tokio::test]

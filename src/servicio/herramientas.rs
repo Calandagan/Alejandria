@@ -11,7 +11,8 @@ use crate::git;
 use crate::indice::{Consulta, DocIndexado, Indice, RegistroArchivo, TipoDoc, TipoTrabajo};
 use crate::modelo::{
     Acta, Agente, Cambio, Decision, EstadoDecision, EstadoIdea, EstadoIntegracion, FuenteArchivo,
-    Idea, Origen, PaginaComponente, Ubicacion, id_cambio_de_acta,
+    Idea, Origen, PaginaComponente, Prueba, ResultadoPrueba, Ubicacion, Verificacion,
+    id_cambio_de_acta,
 };
 use crate::proyectos::{self, ProyectoConfig, UbicacionConfig, cargar_proyectos};
 use crate::secretos::{Exclusiones, Filtro};
@@ -26,6 +27,10 @@ const TOPE_MOTIVO_EN_LINEA: usize = 120;
 const TOPE_LINEA_SENAL: usize = 200;
 /// Lo que ocupa el texto del resumen de pruebas, antes de añadir la etiqueta.
 const TOPE_PRUEBAS_EN_LINEA: usize = 120;
+/// Largo máximo del nombre corto de una prueba y de su fuente visible.
+const TOPE_NOMBRE_CORTO: usize = 80;
+/// Líneas de detalle de la verificación que muestra `donde_quedamos` por entrada.
+const MAX_DETALLE_VERIFICACION_MCP: usize = 10;
 const MAX_REGISTROS: usize = 8;
 const MAX_CAMBIOS_MCP: usize = 6;
 const MAX_AVISOS: usize = 5;
@@ -297,11 +302,15 @@ impl ResumenProyecto {
             salida.push_str(&format!("\n{}\n", linea_componentes(slug, &self.componentes)));
         }
         salida.push_str("\n## Últimos cambios\n");
-        let formatear: fn(&EntradaProyecto) -> String = if mcp {
+        if mcp {
             salida.push_str("(detalle completo de cada uno: leer(\"<id>\"))\n");
-            EntradaProyecto::linea_mcp
-        } else {
-            EntradaProyecto::linea_para_presupuesto_web
+        }
+        let formatear = |entrada: &EntradaProyecto| -> String {
+            if mcp {
+                entrada.linea_mcp(slug)
+            } else {
+                entrada.linea_para_presupuesto_web()
+            }
         };
         agregar_lista(
             &mut salida,
@@ -970,7 +979,27 @@ pub fn doc_de_ficha(proyecto: &str, texto: &str) -> DocIndexado {
     }
 }
 
+/// Una línea del detalle de la verificación: ya trae el resultado («pasó: …») y conserva su
+/// fuente (`conv:…#mN`, `acta:…` o el texto que la prueba guardó como evidencia).
+#[derive(Clone, Debug)]
+pub struct DetalleVerificacion {
+    pub texto: String,
+    pub fuente: String,
+}
+impl DetalleVerificacion {
+    /// La línea tal como va en la salida de texto de las herramientas MCP.
+    fn linea_mcp(&self) -> String {
+        if self.fuente.is_empty() {
+            format!("  - {}", self.texto)
+        } else {
+            format!("  - {} ({})", self.texto, self.fuente)
+        }
+    }
+}
+
 /// Datos de una entrada, compartidos por el resumen MCP y las vistas web.
+/// `verificacion` es el resumen visible (conteos o estado en palabras en un cambio; el texto
+/// declarado en un acta pendiente) y `verificacion_detalle`, sus líneas de detalle.
 pub struct EntradaProyecto {
     pub fecha: DateTime<Utc>,
     pub id: String,
@@ -983,6 +1012,7 @@ pub struct EntradaProyecto {
     pub componentes: Vec<String>,
     pub origen: String,
     pub verificacion: String,
+    pub verificacion_detalle: Vec<DetalleVerificacion>,
     pub pendiente_de_procesar: bool,
     pub ubicacion: String,
     pub conversacion_no_identificada: bool,
@@ -990,6 +1020,31 @@ pub struct EntradaProyecto {
 }
 
 impl EntradaProyecto {
+    /// El resumen de la verificación sin etiqueta. En un cambio ya es una línea corta («7
+    /// pasaron, 5 fallaron, 10 sin conclusión» o el estado en palabras); en un acta pendiente
+    /// el texto declarado se recorta a una línea.
+    pub(crate) fn verificacion_resumen_visible(&self) -> String {
+        if self.pendiente_de_procesar {
+            limitar_caracteres(&una_linea(&self.verificacion), TOPE_PRUEBAS_EN_LINEA)
+        } else {
+            self.verificacion.clone()
+        }
+    }
+
+    /// El texto contra el que filtra la línea de tiempo web: el resumen, el texto declarado y
+    /// cada línea de detalle con su fuente.
+    pub(crate) fn verificacion_para_filtrar(&self) -> String {
+        let mut partes = vec![
+            self.verificacion.clone(),
+            self.verificacion_resumen_visible(),
+        ];
+        for detalle in &self.verificacion_detalle {
+            partes.push(detalle.texto.clone());
+            partes.push(detalle.fuente.clone());
+        }
+        partes.join(" ")
+    }
+
     fn verificacion_breve(&self) -> String {
         let etiqueta = if self.pendiente_de_procesar {
             "pruebas (declaradas)"
@@ -998,7 +1053,7 @@ impl EntradaProyecto {
         };
         format!(
             "{etiqueta}: {}",
-            limitar_caracteres(&una_linea(&self.verificacion), TOPE_PRUEBAS_EN_LINEA)
+            limitar_caracteres(&self.verificacion_resumen_visible(), TOPE_PRUEBAS_EN_LINEA)
         )
     }
 
@@ -1066,7 +1121,7 @@ impl EntradaProyecto {
         (cabecera, verificacion)
     }
 
-    fn linea_mcp(&self) -> String {
+    fn linea_mcp(&self, slug: &str) -> String {
         let (mut linea, verificacion) = self.cabecera_y_verificacion();
         let titulo = una_linea(&self.titulo);
         let agente = una_linea(&self.agente);
@@ -1114,6 +1169,19 @@ impl EntradaProyecto {
         agregar_a_linea(
             &mut linea, etiqueta_motivo, &motivo, TOPE_LINEA_CAMBIO, TOPE_MOTIVO_EN_LINEA,
         );
+        // Debajo de la línea de la entrada van, como mucho, diez líneas de detalle de la
+        // verificación; el resto se resume en una línea final con la ruta de la entrada.
+        for detalle in self.verificacion_detalle.iter().take(MAX_DETALLE_VERIFICACION_MCP) {
+            linea.push('\n');
+            linea.push_str(&detalle.linea_mcp());
+        }
+        let omitidos = self
+            .verificacion_detalle
+            .len()
+            .saturating_sub(MAX_DETALLE_VERIFICACION_MCP);
+        if omitidos > 0 {
+            linea.push_str(&format!("\n  … y {omitidos} más: /e/{slug}/{}", self.id));
+        }
         linea
     }
 
@@ -1179,6 +1247,7 @@ fn registro_de_acta(acta: &Acta) -> EntradaProyecto {
         componentes: Vec::new(),
         origen: "acta".into(),
         verificacion: acta.verificacion_declarada.clone(),
+        verificacion_detalle: Vec::new(),
         pendiente_de_procesar: true,
         ubicacion: formato_ubicacion(&acta.ubicacion, Some(&acta.carpeta)),
         conversacion_no_identificada: false,
@@ -1208,7 +1277,8 @@ fn registro_de_cambio(cambio: &Cambio, acta: Option<&Acta>) -> EntradaProyecto {
         },
         componentes: cambio.componentes.clone(),
         origen: origen_texto(&cambio.origen).into(),
-        verificacion: texto_verificacion(cambio),
+        verificacion: resumen_verificacion(&cambio.verificacion),
+        verificacion_detalle: detalle_verificacion(&cambio.verificacion.pruebas),
         pendiente_de_procesar: false,
         ubicacion: formato_ubicacion(&cambio.ubicacion, acta.map(|acta| acta.carpeta.as_str())),
         conversacion_no_identificada: cambio.conversacion_no_identificada,
@@ -1216,58 +1286,516 @@ fn registro_de_cambio(cambio: &Cambio, acta: Option<&Acta>) -> EntradaProyecto {
     }
 }
 
-pub(crate) fn texto_verificacion(cambio: &Cambio) -> String {
-    if cambio.verificacion.pruebas.is_empty() {
-        cambio.verificacion.estado.clone()
+/// El resumen de una línea de la verificación: los conteos por resultado, omitiendo los
+/// ceros («7 pasaron, 5 fallaron, 10 sin conclusión»). Sin pruebas, el estado en palabras
+/// («sin_probar» se muestra «sin probar», no el código interno).
+pub(crate) fn resumen_verificacion(verificacion: &Verificacion) -> String {
+    if verificacion.pruebas.is_empty() {
+        return estado_verificacion_en_palabras(&verificacion.estado);
+    }
+    let (mut pasaron, mut fallaron, mut sin_conclusion) = (0usize, 0usize, 0usize);
+    for prueba in &verificacion.pruebas {
+        match prueba.resultado {
+            ResultadoPrueba::Paso => pasaron += 1,
+            ResultadoPrueba::Fallo => fallaron += 1,
+            ResultadoPrueba::NoConcluyente => sin_conclusion += 1,
+        }
+    }
+    let mut partes = Vec::new();
+    if pasaron == 1 {
+        partes.push("1 pasó".to_owned());
+    } else if pasaron > 0 {
+        partes.push(format!("{pasaron} pasaron"));
+    }
+    if fallaron == 1 {
+        partes.push("1 falló".to_owned());
+    } else if fallaron > 0 {
+        partes.push(format!("{fallaron} fallaron"));
+    }
+    if sin_conclusion == 1 {
+        partes.push("1 sin conclusión".to_owned());
+    } else if sin_conclusion > 0 {
+        partes.push(format!("{sin_conclusion} sin conclusión"));
+    }
+    partes.join(", ")
+}
+
+fn estado_verificacion_en_palabras(estado: &str) -> String {
+    let palabras = estado.replace('_', " ");
+    let palabras = palabras.split_whitespace().collect::<Vec<_>>().join(" ");
+    if palabras.is_empty() {
+        "sin probar".into()
     } else {
-        cambio
-            .verificacion
-            .pruebas
-            .iter()
-            .map(|prueba| {
-                let resultado = if matches!(
-                    prueba.resultado,
-                    crate::modelo::ResultadoPrueba::NoConcluyente
-                ) && prueba.evidencia.contains("(declarado, sin evidencia)")
-                {
-                    "no concluyente (declarado, sin evidencia)"
-                } else {
-                    resultado_prueba(&prueba.resultado)
-                };
-                format!(
-                    "{resultado}: {} ({})",
-                    una_linea(&prueba.que),
-                    una_linea(&prueba.evidencia)
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("; ")
+        palabras
     }
 }
 
-pub(crate) fn resultado_prueba(resultado: &crate::modelo::ResultadoPrueba) -> &'static str {
+/// El detalle de la verificación, una línea por prueba: el resultado y el nombre corto de lo
+/// probado, con su fuente. Una prueba declarada sin evidencia se lee como tal («declarado por
+/// el agente, sin evidencia: …») y su fuente conserva solo el acta citada.
+pub(crate) fn detalle_verificacion(pruebas: &[Prueba]) -> Vec<DetalleVerificacion> {
+    pruebas
+        .iter()
+        .map(|prueba| {
+            let texto = if es_declarada(prueba) {
+                let breve = limitar_caracteres(&una_linea(&prueba.que), TOPE_NOMBRE_CORTO);
+                if breve.is_empty() {
+                    "declarado por el agente, sin evidencia".to_owned()
+                } else {
+                    format!("declarado por el agente, sin evidencia: {breve}")
+                }
+            } else {
+                let resultado = resultado_prueba(&prueba.resultado);
+                let nombre = nombre_corto_de_prueba(&prueba.que);
+                if nombre.is_empty() {
+                    resultado.to_owned()
+                } else {
+                    format!("{resultado}: {nombre}")
+                }
+            };
+            DetalleVerificacion {
+                texto,
+                fuente: fuente_visible(&prueba.evidencia),
+            }
+        })
+        .collect()
+}
+
+fn es_declarada(prueba: &Prueba) -> bool {
+    prueba.resultado == ResultadoPrueba::NoConcluyente
+        && prueba.evidencia.contains("(declarado, sin evidencia)")
+}
+
+/// La fuente de una prueba tal como se muestra: en una línea, sin la marca de «declarado, sin
+/// evidencia» (ya va en el texto de la línea) y recortada si guardaba un extracto largo. Las
+/// referencias cortas (`conv:…`, `acta:…`) quedan igual; el extracto de salida de una prueba
+/// reconstruida también se muestra sin rutas con carpetas.
+fn fuente_visible(evidencia: &str) -> String {
+    let desescapada = comando_sin_escape(evidencia);
+    let limpia = una_linea(&desescapada).replace(" (declarado, sin evidencia)", "");
+    let sin_rutas = limpia
+        .split_whitespace()
+        .map(token_sin_rutas)
+        .filter(|parte| !parte.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    limitar_caracteres(sin_rutas.trim(), TOPE_NOMBRE_CORTO)
+}
+
+/// El nombre corto de lo que probó una prueba: los archivos de prueba del comando sin sus
+/// carpetas («test_alpha.py, test_beta.py»). Sin archivos reconocibles, el comando sin rutas
+/// (cada ruta reducida a su último componente) y como mucho unos 80 caracteres.
+fn nombre_corto_de_prueba(que: &str) -> String {
+    // Los comandos guardados pueden venir escapados como en JSON (ver `comando_sin_escape`):
+    // se deshace el escapado una sola vez, antes de buscar nombres o de aplicar el respaldo.
+    let limpio = comando_sin_escape(que);
+    if let Some(patron) = patron_unittest_discover(&limpio) {
+        return format!("unittest discover {patron}");
+    }
+    let archivos = archivos_en_texto(&limpio);
+    if !archivos.is_empty() {
+        let mut nombre = archivos[..archivos.len().min(5)].join(", ");
+        if archivos.len() > 5 {
+            nombre.push_str(&format!(", +{} más", archivos.len() - 5));
+        }
+        return nombre;
+    }
+    comando_sin_rutas(&limpio)
+}
+
+/// Deshace el escapado que traen los comandos guardados en la biblioteca, tal como venían en
+/// el JSON de la conversación: `\\` → `\`, `\"` → `"` y el texto `\n` → salto de línea. La
+/// pasada es única, así que un `\\n` queda como el texto `\n` y no como salto. También quita
+/// la comilla inicial suelta (la de apertura del JSON, sin su pareja al cortarse el comando).
+/// Un `\r` solo se trata cuando forma parte de un `\r\n`, para no tocar rutas como `\root`.
+fn comando_sin_escape(que: &str) -> String {
+    let caracteres: Vec<char> = que.chars().collect();
+    let mut salida = String::with_capacity(que.len());
+    let mut indice = 0;
+    while indice < caracteres.len() {
+        let caracter = caracteres[indice];
+        if caracter == '\\' && indice + 1 < caracteres.len() {
+            match caracteres[indice + 1] {
+                '\\' => {
+                    salida.push('\\');
+                    indice += 2;
+                }
+                '"' => {
+                    salida.push('"');
+                    indice += 2;
+                }
+                'n' => {
+                    salida.push('\n');
+                    indice += 2;
+                }
+                'r' if indice + 3 < caracteres.len()
+                    && caracteres[indice + 2] == '\\'
+                    && caracteres[indice + 3] == 'n' =>
+                {
+                    salida.push('\r');
+                    indice += 2;
+                }
+                _ => {
+                    salida.push('\\');
+                    indice += 1;
+                }
+            }
+        } else {
+            salida.push(caracter);
+            indice += 1;
+        }
+    }
+    let recortada = salida.trim_start();
+    recortada.strip_prefix('"').unwrap_or(recortada).to_owned()
+}
+
+/// Si el comando corre `unittest discover` con un patrón (con `-p`/`--pattern`, o un patrón
+/// con `*` entre sus argumentos), el nombre corto es ese patrón con su contexto, sin el
+/// programa ni las rutas: «unittest discover test_*modulo*.py».
+fn patron_unittest_discover(texto: &str) -> Option<String> {
+    let tokens: Vec<String> = segmentos_de_comando(texto)
+        .into_iter()
+        .filter(|segmento| segmento.first().map_or(false, |primero| !es_paso_omitido(primero)))
+        .flatten()
+        .map(|token| token_limpio(&token).to_owned())
+        .collect();
+    let inicio = tokens.windows(2).position(|ventana| {
+        ventana[0].eq_ignore_ascii_case("unittest") && ventana[1].eq_ignore_ascii_case("discover")
+    })? + 2;
+    for posicion in inicio..tokens.len() {
+        let token = &tokens[posicion];
+        if token.eq_ignore_ascii_case("-p") || token.eq_ignore_ascii_case("--pattern") {
+            if let Some(patron) = tokens.get(posicion + 1) {
+                return Some(ultimo_componente(patron));
+            }
+        }
+        if let Some((izquierda, derecha)) = token.split_once('=') {
+            if (izquierda.eq_ignore_ascii_case("-p") || izquierda.eq_ignore_ascii_case("--pattern"))
+                && !derecha.is_empty()
+            {
+                return Some(ultimo_componente(derecha));
+            }
+        }
+    }
+    tokens[inicio..]
+        .iter()
+        .find(|token| token.contains('*'))
+        .map(|token| ultimo_componente(token))
+}
+
+/// Busca los archivos de prueba en un comando ya desescapado, separando por espacios,
+/// comillas, `;`, `&`, saltos de línea y las dos barras (y el resto de signos que delimitan
+/// un argumento). Lo que quedó cortado al final solo cuenta si su nombre trae una extensión
+/// completa y forma de prueba: un resto como `te`, `test_` o `test_gamma.p` se descarta. El
+/// sufijo «::prueba» de pytest tras el nombre del archivo tampoco cuenta como parte del nombre.
+fn archivos_en_texto(texto: &str) -> Vec<String> {
+    let mut archivos: Vec<String> = Vec::new();
+    for componente in componentes_de_prueba(texto) {
+        let limpio = token_limpio(&componente);
+        let candidato = limpio.split("::").next().unwrap_or(limpio);
+        let candidato = candidato.split(':').next().unwrap_or(candidato);
+        let nombre = token_limpio(candidato).to_owned();
+        if es_archivo_de_prueba(&nombre) && !archivos.contains(&nombre) {
+            archivos.push(nombre);
+        }
+    }
+    archivos
+}
+
+fn componentes_de_prueba(texto: &str) -> Vec<String> {
+    let mut componentes = Vec::new();
+    let mut actual = String::new();
+    for caracter in texto.chars() {
+        if caracter.is_whitespace()
+            || matches!(caracter, '"' | '\'' | ';' | '&' | '|' | '<' | '>' | '/' | '\\' | '=')
+        {
+            if !actual.is_empty() {
+                componentes.push(std::mem::take(&mut actual));
+            }
+        } else {
+            actual.push(caracter);
+        }
+    }
+    if !actual.is_empty() {
+        componentes.push(actual);
+    }
+    componentes
+}
+
+fn es_archivo_de_prueba(nombre: &str) -> bool {
+    let minusculas = nombre.to_lowercase();
+    let Some((tallo, extension)) = minusculas.rsplit_once('.') else {
+        return false;
+    };
+    if !matches!(
+        extension,
+        "py" | "js"
+            | "mjs"
+            | "cjs"
+            | "ts"
+            | "mts"
+            | "cts"
+            | "jsx"
+            | "tsx"
+            | "rs"
+            | "go"
+            | "rb"
+            | "php"
+            | "java"
+            | "kt"
+            | "kts"
+            | "scala"
+            | "cs"
+            | "cpp"
+            | "cc"
+            | "cxx"
+            | "hpp"
+            | "lua"
+            | "pl"
+            | "pm"
+            | "ex"
+            | "exs"
+            | "erl"
+            | "clj"
+            | "hs"
+            | "swift"
+            | "dart"
+    ) {
+        return false;
+    }
+    tallo == "test"
+        || tallo.starts_with("test_")
+        || tallo.starts_with("test-")
+        || tallo.ends_with("_test")
+        || tallo.ends_with("-test")
+        || tallo.ends_with("_spec")
+        || tallo.ends_with("-spec")
+        || tallo.ends_with(".test")
+        || tallo.ends_with(".spec")
+        || tallo.contains(".test.")
+        || tallo.contains(".spec.")
+}
+
+/// El respaldo sin archivos de prueba: el comando desescapado sin los pasos de ubicación ni
+/// de mensajes (`Set-Location`, `Push-Location`, `Pop-Location`, `Write-Host`), sin las
+/// asignaciones `$x = …`, con cada ruta reducida a su último componente y sin la extensión
+/// de los programas (`.exe`, `.cmd`, `.bat`), en una línea de como mucho 80 caracteres.
+/// Nunca queda una ruta con carpetas.
+fn comando_sin_rutas(que: &str) -> String {
+    let util = sin_fragmento_final_cortado(que);
+    let mut partes: Vec<String> = Vec::new();
+    for segmento in segmentos_de_comando(&util) {
+        let tokens: Vec<&str> = segmento.iter().map(|token| token_limpio(token)).collect();
+        let mut indice = 0;
+        // Asignaciones al inicio del paso: `$x = valor` o `$x=valor` no dicen qué se probó.
+        while indice < tokens.len() {
+            if tokens[indice].starts_with('$') && tokens[indice].contains('=') {
+                indice += 1;
+            } else if tokens[indice].starts_with('$') && tokens.get(indice + 1) == Some(&"=") {
+                indice += 3;
+            } else {
+                break;
+            }
+        }
+        if indice < tokens.len() && es_paso_omitido(tokens[indice]) {
+            continue;
+        }
+        while indice < tokens.len() {
+            let token = tokens[indice];
+            if token.starts_with('$') && token.contains('=') {
+                indice += 1;
+                continue;
+            }
+            if token.starts_with('$') && tokens.get(indice + 1) == Some(&"=") {
+                indice += 3;
+                continue;
+            }
+            partes.push(token_sin_rutas(token));
+            indice += 1;
+        }
+    }
+    let partes: Vec<String> = partes.into_iter().filter(|parte| !parte.is_empty()).collect();
+    limitar_caracteres(&partes.join(" "), TOPE_NOMBRE_CORTO)
+}
+
+/// Quita del final lo que quedó cortado a mitad de un nombre de prueba (`tests\test_`,
+/// `test_del`): sin extensión completa no es un dato, es el corte. Un último token completo
+/// (`npm test`, `ajustes.toml`) se queda tal cual.
+fn sin_fragmento_final_cortado(texto: &str) -> String {
+    if texto.ends_with(|caracter: char| {
+        caracter.is_whitespace() || matches!(caracter, ';' | '&' | '"' | '\'')
+    }) {
+        return texto.to_owned();
+    }
+    if let Some(posicion) = texto.rfind(['\\', '/']) {
+        let fragmento = &texto[posicion + 1..];
+        if fragmento.to_lowercase().starts_with("test")
+            && !fragmento.contains('.')
+            && fragmento
+                .chars()
+                .all(|caracter| caracter.is_alphanumeric() || "_-*".contains(caracter))
+        {
+            return texto[..posicion].to_owned();
+        }
+    }
+    if let Some(posicion) = texto.rfind(|caracter: char| {
+        caracter.is_whitespace() || matches!(caracter, ';' | '&' | '"' | '\'' | '(' | ')')
+    }) {
+        let fragmento = &texto[posicion + 1..];
+        let minusculas = fragmento.to_lowercase();
+        if (minusculas.starts_with("test_") || minusculas.starts_with("test-"))
+            && !fragmento.contains('.')
+        {
+            return texto[..posicion].trim_end().to_owned();
+        }
+    }
+    texto.to_owned()
+}
+
+/// Los pasos de un comando que solo cambian de carpeta o anuncian: no dicen qué se probó.
+fn es_paso_omitido(token: &str) -> bool {
+    matches!(
+        token_limpio(token).to_lowercase().as_str(),
+        "set-location" | "push-location" | "pop-location" | "write-host"
+    )
+}
+
+/// Un token del respaldo sin carpetas: si trae barras es una ruta y queda su último
+/// componente (sin tocar una URL, que no es una ruta de disco); a los programas se les quita
+/// la extensión `.exe`, `.cmd` o `.bat` (`python.exe` → `python`, `npm.cmd` → `npm`).
+fn token_sin_rutas(token: &str) -> String {
+    // Un salto (o tabulador) dentro de un token entrecomillado tampoco parte la línea.
+    let normalizado: String = token_limpio(token)
+        .chars()
+        .map(|caracter| if matches!(caracter, '\n' | '\r' | '\t') { ' ' } else { caracter })
+        .collect();
+    let limpio = normalizado.as_str();
+    if limpio.is_empty() {
+        return String::new();
+    }
+    if let Some((izquierda, derecha)) = limpio.split_once('=') {
+        if !izquierda.is_empty()
+            && !izquierda.contains(['\\', '/'])
+            && tiene_carpetas(derecha)
+        {
+            let sin_ruta = sin_extension_programa(&ultimo_componente(derecha));
+            return format!("{izquierda}={sin_ruta}");
+        }
+    }
+    let base = if tiene_carpetas(limpio) {
+        ultimo_componente(limpio)
+    } else {
+        limpio.to_owned()
+    };
+    sin_extension_programa(&base)
+}
+
+fn tiene_carpetas(token: &str) -> bool {
+    !token.contains("://") && token.contains(['/', '\\'])
+}
+
+fn sin_extension_programa(nombre: &str) -> String {
+    let minusculas = nombre.to_lowercase();
+    for extension in [".exe", ".cmd", ".bat"] {
+        if minusculas.ends_with(extension) {
+            return nombre[..nombre.len() - extension.len()].to_owned();
+        }
+    }
+    nombre.to_owned()
+}
+
+fn cerrar_token(segmento: &mut Vec<String>, actual: &mut String) {
+    if !actual.is_empty() {
+        segmento.push(std::mem::take(actual));
+    }
+}
+
+fn cerrar_segmento(
+    segmentos: &mut Vec<Vec<String>>,
+    segmento: &mut Vec<String>,
+    actual: &mut String,
+) {
+    cerrar_token(segmento, actual);
+    if !segmento.is_empty() {
+        segmentos.push(std::mem::take(segmento));
+    }
+}
+
+/// Trocea un comando en pasos separados por `;`, `&`, `|` o saltos de línea, y cada paso en
+/// tokens por espacios, respetando las comillas dobles (una ruta entre comillas puede traer
+/// espacios). Las comillas no quedan en los trozos.
+fn segmentos_de_comando(texto: &str) -> Vec<Vec<String>> {
+    let mut segmentos: Vec<Vec<String>> = Vec::new();
+    let mut segmento: Vec<String> = Vec::new();
+    let mut actual = String::new();
+    let mut en_comillas = false;
+    for caracter in texto.chars() {
+        match caracter {
+            '"' => en_comillas = !en_comillas,
+            ';' | '&' | '|' | '\n' | '\r' if !en_comillas => {
+                cerrar_segmento(&mut segmentos, &mut segmento, &mut actual)
+            }
+            _ if caracter.is_whitespace() && !en_comillas => {
+                cerrar_token(&mut segmento, &mut actual)
+            }
+            _ => actual.push(caracter),
+        }
+    }
+    cerrar_segmento(&mut segmentos, &mut segmento, &mut actual);
+    segmentos
+}
+
+fn token_limpio(token: &str) -> &str {
+    token.trim_matches(|caracter: char| {
+        matches!(
+            caracter,
+            '"' | '\'' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';' | '\r' | '`'
+        )
+    })
+}
+
+fn ultimo_componente(ruta: &str) -> String {
+    token_limpio(
+        ruta.rsplit(['/', '\\'])
+            .find(|parte| !parte.is_empty())
+            .unwrap_or(ruta),
+    )
+    .to_owned()
+}
+
+pub(crate) fn resultado_prueba(resultado: &ResultadoPrueba) -> &'static str {
     match resultado {
-        crate::modelo::ResultadoPrueba::Paso => "pasó",
-        crate::modelo::ResultadoPrueba::Fallo => "falló",
-        crate::modelo::ResultadoPrueba::NoConcluyente => "no concluyente",
+        ResultadoPrueba::Paso => "pasó",
+        ResultadoPrueba::Fallo => "falló",
+        ResultadoPrueba::NoConcluyente => "no concluyente",
     }
 }
 
 /// `carpeta_trabajo` es la carpeta donde trabajó el agente, si se conoce; sin ella se muestra
-/// la raíz de la ubicación.
+/// la raíz de la ubicación. Solo se nombran la rama y la integración cuando se conocen: nada
+/// de «sin rama» ni de «integración desconocido».
 fn formato_ubicacion(ubicacion: &Ubicacion, carpeta_trabajo: Option<&str>) -> String {
     let carpeta = carpeta_trabajo
-        .filter(|carpeta| !carpeta.is_empty())
+        .filter(|carpeta| !carpeta.trim().is_empty())
         .unwrap_or(&ubicacion.carpeta);
-    let rama = ubicacion.rama.as_deref().unwrap_or("sin rama");
+    let mut partes: Vec<String> = Vec::new();
+    if !carpeta.trim().is_empty() {
+        partes.push(format!("carpeta {carpeta}"));
+    }
+    if let Some(rama) = ubicacion.rama.as_deref().filter(|rama| !rama.trim().is_empty()) {
+        partes.push(format!("rama {rama}"));
+    }
     let integracion = match ubicacion.integracion {
-        EstadoIntegracion::SoloEnCopiaDeTrabajo => "copia de trabajo",
-        EstadoIntegracion::EnRama => "en rama",
-        EstadoIntegracion::IntegradoEnPrincipal => "integrado en principal",
-        EstadoIntegracion::Publicado => "publicado",
-        EstadoIntegracion::Desconocido => "desconocido",
+        EstadoIntegracion::SoloEnCopiaDeTrabajo => Some("copia de trabajo"),
+        EstadoIntegracion::EnRama => Some("en rama"),
+        EstadoIntegracion::IntegradoEnPrincipal => Some("integrado en principal"),
+        EstadoIntegracion::Publicado => Some("publicado"),
+        EstadoIntegracion::Desconocido => None,
     };
-    format!("carpeta {carpeta}, rama {rama}, integración {integracion}")
+    if let Some(integracion) = integracion {
+        partes.push(format!("integración {integracion}"));
+    }
+    partes.join(", ")
 }
 
 /// Los proyectos se releen en cada llamada, como hace el vigilante: uno registrado con
@@ -1555,6 +2083,7 @@ mod pruebas_detalle_breve {
             componentes: Vec::new(),
             origen: "acta".into(),
             verificacion: "pasó: cargo test".into(),
+            verificacion_detalle: Vec::new(),
             pendiente_de_procesar: false,
             ubicacion: "carpeta D:/proyecto".into(),
             conversacion_no_identificada: true,
@@ -1563,6 +2092,220 @@ mod pruebas_detalle_breve {
         let detalle = entrada.detalle_breve();
         let etiquetas: Vec<_> = detalle.iter().map(|(nombre, _)| *nombre).collect();
         assert_eq!(etiquetas, ["Fecha", "Agente", "Verificación", "Conversación", "Ubicación", "Por qué"]);
+    }
+}
+
+#[cfg(test)]
+mod pruebas_verificacion_legible {
+    use super::*;
+
+    fn prueba(que: &str, resultado: ResultadoPrueba, evidencia: &str) -> Prueba {
+        Prueba {
+            que: que.into(),
+            donde: "local".into(),
+            resultado,
+            evidencia: evidencia.into(),
+        }
+    }
+
+    #[test]
+    fn el_resumen_cuenta_por_resultado_y_omite_los_ceros() {
+        let verificacion = Verificacion {
+            estado: "con_pruebas".into(),
+            pruebas: vec![
+                prueba("a", ResultadoPrueba::Paso, "conv:codex:s1#m1"),
+                prueba("b", ResultadoPrueba::Paso, "conv:codex:s1#m2"),
+                prueba("c", ResultadoPrueba::Fallo, "conv:codex:s1#m3"),
+            ],
+        };
+        assert_eq!(resumen_verificacion(&verificacion), "2 pasaron, 1 falló");
+        let una = Verificacion {
+            estado: "con_pruebas".into(),
+            pruebas: vec![prueba("a", ResultadoPrueba::NoConcluyente, "conv:codex:s1#m1")],
+        };
+        assert_eq!(resumen_verificacion(&una), "1 sin conclusión");
+    }
+
+    #[test]
+    fn sin_pruebas_el_resumen_muestra_el_estado_en_palabras() {
+        let sin_probar = Verificacion {
+            estado: "sin_probar".into(),
+            pruebas: vec![],
+        };
+        assert_eq!(resumen_verificacion(&sin_probar), "sin probar");
+        let vacio = Verificacion {
+            estado: String::new(),
+            pruebas: vec![],
+        };
+        assert_eq!(resumen_verificacion(&vacio), "sin probar");
+    }
+
+    #[test]
+    fn el_nombre_corto_reconoce_los_patrones_de_archivo_de_prueba() {
+        let comando = r#"python -m pytest "C:\Mi proyecto\tests\test_alpha.py" tests\util_test.py web\panel.test.ts web\panel.spec.mjs tests/test_beta.py::test_caso tests/test_alpha.py"#;
+        assert_eq!(
+            archivos_en_texto(comando),
+            ["test_alpha.py", "util_test.py", "panel.test.ts", "panel.spec.mjs", "test_beta.py"]
+        );
+        assert_eq!(
+            nombre_corto_de_prueba(comando),
+            "test_alpha.py, util_test.py, panel.test.ts, panel.spec.mjs, test_beta.py"
+        );
+    }
+
+    #[test]
+    fn sin_archivos_de_prueba_el_nombre_corto_usa_el_comando_sin_rutas() {
+        assert_eq!(
+            nombre_corto_de_prueba(
+                r"D:\Ejemplo\python.exe -m verificar --configuracion D:\Ejemplo\config\ajustes.toml"
+            ),
+            "python -m verificar --configuracion ajustes.toml"
+        );
+    }
+
+    #[test]
+    fn el_nombre_corto_desescapea_los_comandos_guardados_como_en_json() {
+        // Tal como quedan en memoria tras leer el TOML literal de la biblioteca: comilla
+        // inicial suelta, barras dobles, comillas escapadas y, a veces, el texto `\n`.
+        let casos = [
+            (
+                r##""Set-Location \"D:\\Ejemplo\\app\"; D:\\Ejemplo\\venv\\Scripts\\python.exe -m pytest -q tests\\test_alpha.py tests\\test_beta.py tests\\test_gamma.py -k "##,
+                "test_alpha.py, test_beta.py, test_gamma.py",
+            ),
+            (
+                r##""Set-Location \"D:\\Ejemplo\\app\"; D:\\Ejemplo\\venv\\Scripts\\python.exe -m pytest -q tests\\test_alpha.py tests\\test_delta.py te"##,
+                "test_alpha.py, test_delta.py",
+            ),
+            (
+                r##""Set-Location \"D:\\Ejemplo\\app\"; D:\\Ejemplo\\venv\\Scripts\\python.exe -m pytest -q tests\\test_alpha.py tests\\test_beta.py tests\\test_"##,
+                "test_alpha.py, test_beta.py",
+            ),
+            (
+                r##""Push-Location \"D:\\Ejemplo\\servicio\"\n& \"D:\\Ejemplo\\.venv\\Scripts\\python.exe\" -m unittest discover -p \"test_*modulo*.py\" -q\nPop-Location"##,
+                "unittest discover test_*modulo*.py",
+            ),
+            (
+                r##""Write-Host \"=== WEB TESTS ===\" ; Push-Location \"D:\\Ejemplo\\web\"; npm.cmd test; $rc = $LASTEXITCODE; Pop-Location"##,
+                "npm test",
+            ),
+        ];
+        for (comando, esperado) in casos {
+            assert_eq!(nombre_corto_de_prueba(comando), esperado, "{comando}");
+        }
+    }
+
+    #[test]
+    fn el_nombre_corto_usa_los_saltos_escapados_como_separadores_y_descarta_lo_cortado() {
+        // El `\n` literal separa comandos; el archivo repetido no se duplica y el último
+        // nombre, cortado a mitad de la extensión, no cuenta.
+        assert_eq!(
+            nombre_corto_de_prueba(
+                r##""Set-Location \"D:\\Ejemplo\\app\"\n& D:\\Ejemplo\\venv\\Scripts\\python.exe -m pytest -q tests\\test_alpha.py\ntests\\test_beta.py tests\\test_alpha.py tests\\test_gamma.p"##
+            ),
+            "test_alpha.py, test_beta.py"
+        );
+        // Cortado a mitad del nombre, sin extensión completa: tampoco cuenta.
+        assert_eq!(
+            nombre_corto_de_prueba(
+                r##""Set-Location \"D:\\Ejemplo\\app\"; D:\\Ejemplo\\venv\\Scripts\\python.exe -m pytest -q tests\\test_alpha.py tests\\test_del"##
+            ),
+            "test_alpha.py"
+        );
+    }
+
+    #[test]
+    fn con_mas_de_cinco_archivos_el_nombre_corto_muestra_cinco_y_el_resto_contado() {
+        assert_eq!(
+            nombre_corto_de_prueba(
+                "pytest tests/test_numero_01.py tests/test_numero_02.py tests/test_numero_03.py \
+                 tests/test_numero_04.py tests/test_numero_05.py tests/test_numero_06.py \
+                 tests/test_numero_07.py"
+            ),
+            "test_numero_01.py, test_numero_02.py, test_numero_03.py, test_numero_04.py, \
+             test_numero_05.py, +2 más"
+        );
+        // Con justo cinco no hay resto que contar.
+        assert_eq!(
+            nombre_corto_de_prueba(
+                "pytest tests/test_numero_01.py tests/test_numero_02.py tests/test_numero_03.py \
+                 tests/test_numero_04.py tests/test_numero_05.py"
+            ),
+            "test_numero_01.py, test_numero_02.py, test_numero_03.py, test_numero_04.py, \
+             test_numero_05.py"
+        );
+    }
+
+    #[test]
+    fn el_respaldo_quita_pasos_asignaciones_y_extensiones_de_programa() {
+        assert_eq!(
+            nombre_corto_de_prueba(
+                r##""Set-Location \"D:\\Ejemplo\\app\"; D:\\Ejemplo\\venv\\Scripts\\python.exe -m verificar --configuracion D:\\Ejemplo\\config\\ajustes.toml"##
+            ),
+            "python -m verificar --configuracion ajustes.toml"
+        );
+        let nombre = nombre_corto_de_prueba(
+            r"D:\Ejemplo\herramientas\correr.bat --modo scripts/run_eval.py",
+        );
+        assert_eq!(nombre, "correr --modo run_eval.py");
+        assert!(!nombre.contains('\\') && !nombre.contains('/'), "{nombre}");
+    }
+
+    #[test]
+    fn una_prueba_reconstruida_tambien_sale_limpia_en_texto_y_fuente() {
+        // En las reconstruidas la evidencia no es una referencia `conv:`/`acta:`, sino el
+        // extracto de salida: tampoco debe traer rutas con carpetas.
+        let detalle = detalle_verificacion(&[
+            prueba(
+                r##""Set-Location \"D:\\Ejemplo\\app\"; D:\\Ejemplo\\venv\\Scripts\\python.exe -m pytest -q tests\\test_alpha.py tests\\test_beta.py"##,
+                ResultadoPrueba::Paso,
+                r"D:\Ejemplo\proyecto\tests\test_alpha.py::test_caso PASSED",
+            ),
+            prueba(
+                r##""Set-Location \"D:\\Ejemplo\\app\"; D:\\Ejemplo\\venv\\Scripts\\python.exe -m pytest -q tests\\test_alpha.py"##,
+                ResultadoPrueba::Paso,
+                r"3 passed\nD:\\Ejemplo\\proyecto\\tests\\test_alpha.py",
+            ),
+        ]);
+        assert_eq!(detalle[0].texto, "pasó: test_alpha.py, test_beta.py");
+        assert_eq!(detalle[0].fuente, "test_alpha.py::test_caso PASSED");
+        assert_eq!(detalle[1].texto, "pasó: test_alpha.py");
+        assert_eq!(detalle[1].fuente, "3 passed test_alpha.py");
+    }
+
+    #[test]
+    fn el_detalle_declarado_se_lee_como_declarado_y_conserva_solo_el_acta() {
+        let detalle = detalle_verificacion(&[prueba(
+            "Se comprobó el menú a mano",
+            ResultadoPrueba::NoConcluyente,
+            "acta:A-20261205-120000-a001 (declarado, sin evidencia)",
+        )]);
+        assert_eq!(detalle.len(), 1);
+        assert_eq!(
+            detalle[0].texto,
+            "declarado por el agente, sin evidencia: Se comprobó el menú a mano"
+        );
+        assert_eq!(detalle[0].fuente, "acta:A-20261205-120000-a001");
+    }
+
+    #[test]
+    fn la_ubicacion_omite_la_rama_y_la_integracion_desconocidas() {
+        let desconocida = Ubicacion {
+            carpeta: "D:/proyecto".into(),
+            rama: None,
+            commit: None,
+            integracion: EstadoIntegracion::Desconocido,
+        };
+        assert_eq!(formato_ubicacion(&desconocida, None), "carpeta D:/proyecto");
+        let conocida = Ubicacion {
+            carpeta: "D:/proyecto".into(),
+            rama: Some("rama-ejemplo".into()),
+            commit: None,
+            integracion: EstadoIntegracion::EnRama,
+        };
+        assert_eq!(
+            formato_ubicacion(&conocida, Some("D:/proyecto/src")),
+            "carpeta D:/proyecto/src, rama rama-ejemplo, integración en rama"
+        );
     }
 }
 

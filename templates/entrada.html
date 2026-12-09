@@ -17,6 +17,16 @@
   <section>
     <h2>Verificación</h2>
     <div class="cuerpo">{{ verificacion }}</div>
+    {% if !verificacion_detalle.is_empty() %}
+      <details>
+        <summary>ver detalle</summary>
+        <ul>
+          {% for linea in verificacion_detalle %}
+            <li>{{ linea.texto }}{% if !linea.fuente.is_empty() %} ({% if linea.vinculada %}<a href="{{ linea.enlace }}">{{ linea.fuente }}</a>{% else %}{{ linea.fuente }}{% endif %}){% endif %}</li>
+          {% endfor %}
+        </ul>
+      </details>
+    {% endif %}
   </section>
   <section>
     <h2>Pendiente</h2>

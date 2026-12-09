@@ -133,6 +133,13 @@ button {
   font-weight: 700;
 }
 
+summary {
+  min-height: 2.75rem;
+  padding: 0.35rem 0;
+  cursor: pointer;
+  font-weight: 700;
+}
+
 .estado {
   width: fit-content;
   padding: 0.15rem 0.55rem;

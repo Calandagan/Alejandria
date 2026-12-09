@@ -48,6 +48,7 @@ struct EntradaVista<'a> {
     que_hice: String,
     por_que: String,
     ubicacion: String,
+    verificacion: String,
 }
 
 struct RecienteVista<'a> {
@@ -181,7 +182,7 @@ pub(super) async fn proyecto(
             filtro_contiene(&filtros.agente, &entrada.agente)
                 && filtro_contiene(&filtros.componente, &entrada.componentes.join(" "))
                 && filtro_contiene(&filtros.origen, &entrada.origen)
-                && filtro_contiene(&filtros.verificacion, &entrada.verificacion)
+                && filtro_contiene(&filtros.verificacion, &entrada.verificacion_para_filtrar())
                 && desde.is_none_or(|fecha| entrada.fecha.date_naive() >= fecha)
                 && hasta.is_none_or(|fecha| entrada.fecha.date_naive() <= fecha)
         })
@@ -196,6 +197,7 @@ pub(super) async fn proyecto(
             que_hice: entrada.que_hice.clone(),
             por_que: entrada.por_que.clone(),
             ubicacion: entrada.ubicacion.clone(),
+            verificacion: entrada.verificacion_resumen_visible(),
         })
         .collect();
     let sin_entradas = entradas.is_empty();

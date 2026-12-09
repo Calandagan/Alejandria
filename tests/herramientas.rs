@@ -269,7 +269,14 @@ fn la_verificacion_declarada_se_etiqueta_antes_de_recortar_que() {
     let salida = donde_quedamos(&estado, PROYECTO).unwrap();
 
     let linea = salida.lines().find(|linea| linea.contains(&cambio.id)).unwrap();
-    assert!(linea.contains("no concluyente (declarado, sin evidencia):"), "{linea}");
+    assert!(linea.contains("pruebas: 1 sin conclusión"), "{linea}");
+    let detalle = salida
+        .lines()
+        .find(|linea| linea.contains("declarado por el agente, sin evidencia:"))
+        .unwrap();
+    assert!(detalle.contains(&format!("(acta:{})", acta.id)), "{detalle}");
+    assert!(!detalle.contains(&"x".repeat(900)), "{detalle}");
+    assert!(detalle.chars().count() < 220, "{detalle}");
 }
 
 #[test]
@@ -539,8 +546,11 @@ fn donde_quedamos_muestra_la_carpeta_absoluta() {
 
     let linea_raiz = salida.lines().find(|l| l.contains("Trabajo en la raíz")).unwrap();
     let linea_src = salida.lines().find(|l| l.contains("Trabajo en el código")).unwrap();
-    assert!(linea_raiz.contains(&format!("carpeta {raiz}, rama")), "{linea_raiz}");
-    assert!(linea_src.contains(&format!("carpeta {raiz}/src, rama")), "{linea_src}");
+    // La carpeta absoluta se muestra tal cual; sin rama o integración conocidas no hay relleno.
+    assert!(linea_raiz.contains(&format!("carpeta {raiz}")), "{linea_raiz}");
+    assert!(linea_src.contains(&format!("carpeta {raiz}/src")), "{linea_src}");
+    assert!(!linea_raiz.contains("sin rama"), "{linea_raiz}");
+    assert!(!linea_raiz.contains("integración desconocido"), "{linea_raiz}");
     assert!(salida.contains(&raiz), "{salida}");
 }
 
@@ -1217,10 +1227,16 @@ fn r2_la_linea_mcp_conserva_verificacion_aviso_y_motivo() {
         estado.biblioteca.guardar_cambio(&cambio, "Detalle", "escriba").unwrap();
         let salida = donde_quedamos(&estado, PROYECTO).unwrap();
         let linea = salida.lines().find(|linea| linea.starts_with(&format!("- {}", cambio.id))).unwrap();
-        assert!(linea.contains("pruebas: pasó: cargo test"), "{linea}");
+        assert!(linea.contains("pruebas: 1 pasó"), "{linea}");
+        assert!(!linea.contains("cargo test xxx"), "{linea}");
         assert!(linea.contains(aviso), "{linea}");
         assert!(linea.contains("por qué: motivo"), "{linea}");
         assert!(linea.chars().count() <= 450, "{linea}");
+        let detalle = salida
+            .lines()
+            .find(|linea| linea.contains("pasó: cargo test"))
+            .unwrap();
+        assert!(detalle.contains("(conv:codex:s1#m9)"), "{detalle}");
     }
 }
 
@@ -1265,7 +1281,10 @@ fn r8_la_linea_del_cambio_conserva_el_titulo_y_el_motivo() {
     assert!(partes[3].chars().count() <= 50 && partes[3].ends_with("[recortado]"), "{linea}");
     assert!(partes[4].starts_with("carpeta F:/Atlas/apps/panel-pc/web"), "{linea}");
     assert!(partes[4].chars().count() <= 90, "{linea}");
-    assert!(partes[5].starts_with("pruebas:"), "{linea}");
+    assert_eq!(partes[5], "pruebas: 1 sin conclusión", "{linea}");
+    assert!(salida.lines().any(|linea| {
+        linea.contains("declarado por el agente, sin evidencia: node --test: 24/24.")
+    }), "{salida}");
     assert!(linea.contains(&format!(" · por qué: {inicio_motivo}")), "{linea}");
     assert!(linea.chars().count() <= 450, "{linea}");
 }
@@ -1284,12 +1303,14 @@ fn r8_el_peor_caso_conserva_el_titulo_la_verificacion_y_el_aviso() {
     let linea = salida.lines().find(|linea| linea.contains(&cambio.id)).unwrap();
 
     assert!(linea.contains(&format!(" · {titulo} · ")), "{linea}");
-    let verificacion = format!("no concluyente (declarado, sin evidencia): {VERIFICACION_R8}");
-    let prefijo: String = verificacion.chars().take(108).collect();
     assert!(linea.contains(&format!(
-        " · pruebas: {prefijo} [recortado] [conversación no identificada] · por qué: {}",
+        " · pruebas: 1 sin conclusión [conversación no identificada] · por qué: {}",
         "ó".repeat(60)
     )), "{linea}");
+    assert!(!linea.contains(VERIFICACION_R8), "{linea}");
+    assert!(salida.lines().any(|linea| {
+        linea.contains("declarado por el agente, sin evidencia: node --test: 24/24.")
+    }), "{salida}");
     assert!(linea.chars().count() <= 450, "{linea}");
 }
 
@@ -1324,6 +1345,257 @@ fn r8_nueve_cambios_largos_muestran_seis_en_mcp_dentro_del_tope_total() {
     }
     let web = donde_quedamos_estructurado(&estado, PROYECTO).unwrap().unwrap();
     assert_eq!(web.ultimos_cambios().len(), 8);
+}
+
+#[test]
+fn verificacion_mcp_resume_con_conteos_y_detalla_con_nombre_corto() {
+    let (_temporal, estado) = entorno(None);
+    let acta = guardar_acta_del_dia(&estado, 5, "Cambio con pruebas variadas", "", "");
+    let mut cambio = cambio_de(&acta, "Cambio con pruebas variadas", &[]);
+    cambio.verificacion.pruebas = vec![
+        Prueba {
+            que: r#"Set-Location "D:\Ejemplo\proyecto"; D:\Ejemplo\python.exe -m pytest -q tests\test_alpha.py tests/test_beta.py"#.into(),
+            donde: "local".into(),
+            resultado: ResultadoPrueba::Paso,
+            evidencia: "conv:codex:s1#m3".into(),
+        },
+        Prueba {
+            que: "pytest tests/test_gamma.py".into(),
+            donde: "local".into(),
+            resultado: ResultadoPrueba::Paso,
+            evidencia: "conv:codex:s1#m4".into(),
+        },
+        Prueba {
+            que: r"node --test tests\panel.test.mjs".into(),
+            donde: "local".into(),
+            resultado: ResultadoPrueba::Fallo,
+            evidencia: "conv:codex:s1#m5".into(),
+        },
+        Prueba {
+            que: "python -m eval generico.py".into(),
+            donde: "local".into(),
+            resultado: ResultadoPrueba::NoConcluyente,
+            evidencia: "conv:codex:s1#m6".into(),
+        },
+        Prueba {
+            que: "Se ejecutó la batería genérica y pasó según el agente".into(),
+            donde: "local".into(),
+            resultado: ResultadoPrueba::NoConcluyente,
+            evidencia: format!("acta:{} (declarado, sin evidencia)", acta.id),
+        },
+    ];
+    estado.biblioteca.guardar_cambio(&cambio, "Detalle", "escriba").unwrap();
+
+    let salida = donde_quedamos(&estado, PROYECTO).unwrap();
+    let linea = salida.lines().find(|linea| linea.starts_with(&format!("- {}", cambio.id))).unwrap();
+    assert!(linea.contains("pruebas: 2 pasaron, 1 falló, 2 sin conclusión"), "{linea}");
+    assert!(!linea.contains("test_alpha"), "{linea}");
+    for detalle_esperado in [
+        "pasó: test_alpha.py, test_beta.py (conv:codex:s1#m3)",
+        "pasó: test_gamma.py (conv:codex:s1#m4)",
+        "falló: panel.test.mjs (conv:codex:s1#m5)",
+        "no concluyente: python -m eval generico.py (conv:codex:s1#m6)",
+        &format!(
+            "declarado por el agente, sin evidencia: Se ejecutó la batería genérica y pasó según el agente (acta:{})",
+            acta.id
+        ),
+    ] {
+        assert!(salida.lines().any(|linea| linea.contains(detalle_esperado)), "{detalle_esperado}:\n{salida}");
+    }
+    assert!(!salida.contains("Set-Location"), "{salida}");
+    assert!(!salida.contains(r"tests\test_alpha"), "{salida}");
+    assert!(!salida.contains(r"D:\Ejemplo\python.exe"), "{salida}");
+}
+
+#[test]
+fn verificacion_mcp_sin_pruebas_muestra_el_estado_en_palabras() {
+    let (_temporal, estado) = entorno(None);
+    let acta = guardar_acta_del_dia(&estado, 5, "Cambio sin pruebas", "", "");
+    let mut cambio = cambio_de(&acta, "Cambio sin pruebas", &[]);
+    cambio.verificacion.estado = "sin_probar".into();
+    cambio.verificacion.pruebas = vec![];
+    estado.biblioteca.guardar_cambio(&cambio, "Detalle", "escriba").unwrap();
+
+    let salida = donde_quedamos(&estado, PROYECTO).unwrap();
+    let linea = salida.lines().find(|linea| linea.starts_with(&format!("- {}", cambio.id))).unwrap();
+    assert!(linea.contains("pruebas: sin probar"), "{linea}");
+    assert!(!salida.contains("sin_probar"), "{salida}");
+}
+
+#[test]
+fn verificacion_mcp_muestra_como_mucho_diez_detalles_y_luego_la_url() {
+    let (_temporal, estado) = entorno(None);
+    let acta = guardar_acta_del_dia(&estado, 5, "Cambio con muchas pruebas", "", "");
+    let mut cambio = cambio_de(&acta, "Cambio con muchas pruebas", &[]);
+    cambio.verificacion.pruebas = (1..=12)
+        .map(|numero| Prueba {
+            que: format!("pytest tests/test_numero_{numero:02}.py"),
+            donde: "local".into(),
+            resultado: ResultadoPrueba::Paso,
+            evidencia: format!("conv:codex:s1#m{numero}"),
+        })
+        .collect();
+    estado.biblioteca.guardar_cambio(&cambio, "Detalle", "escriba").unwrap();
+
+    let salida = donde_quedamos(&estado, PROYECTO).unwrap();
+    let linea = salida.lines().find(|linea| linea.starts_with(&format!("- {}", cambio.id))).unwrap();
+    assert!(linea.contains("pruebas: 12 pasaron"), "{linea}");
+    assert!(salida.contains("pasó: test_numero_01.py"), "{salida}");
+    assert!(salida.contains("pasó: test_numero_10.py"), "{salida}");
+    assert!(!salida.contains("test_numero_11.py"), "{salida}");
+    assert!(!salida.contains("test_numero_12.py"), "{salida}");
+    assert!(salida.contains(&format!("… y 2 más: /e/atlas/{}", cambio.id)), "{salida}");
+}
+
+#[test]
+fn verificacion_mcp_sin_archivos_de_prueba_usa_el_comando_sin_rutas_y_corto() {
+    let (_temporal, estado) = entorno(None);
+    let acta = guardar_acta_del_dia(&estado, 5, "Cambio con comando largo", "", "");
+    let mut cambio = cambio_de(&acta, "Cambio con comando largo", &[]);
+    cambio.verificacion.pruebas = vec![Prueba {
+        que: format!(
+            r"D:\Ejemplo\herramientas\python.exe -m herramientas.verificar --configuracion D:\Ejemplo\proyecto\config\ajustes.toml {}",
+            "detalle ".repeat(20)
+        ),
+        donde: "local".into(),
+        resultado: ResultadoPrueba::Paso,
+        evidencia: "conv:codex:s1#m7".into(),
+    }];
+    estado.biblioteca.guardar_cambio(&cambio, "Detalle", "escriba").unwrap();
+
+    let salida = donde_quedamos(&estado, PROYECTO).unwrap();
+    let detalle = salida.lines().find(|linea| linea.contains("ajustes.toml")).unwrap();
+    assert!(detalle.contains("pasó: python -m herramientas.verificar"), "{detalle}");
+    assert!(!detalle.contains("python.exe"), "{detalle}");
+    assert!(!detalle.contains(r"D:\Ejemplo"), "{detalle}");
+    let nombre = detalle
+        .trim()
+        .trim_start_matches("- pasó: ")
+        .trim_end_matches(" (conv:codex:s1#m7)");
+    assert!(nombre.chars().count() <= 80, "{nombre} mide {}", nombre.chars().count());
+}
+
+#[test]
+fn verificacion_mcp_con_comandos_guardados_escapados_y_cortados() {
+    let (_temporal, estado) = entorno(None);
+    let acta = guardar_acta_del_dia(&estado, 5, "Cambio con comandos escapados", "", "");
+    let mut cambio = cambio_de(&acta, "Cambio con comandos escapados", &[]);
+    // Como quedan los comandos en la biblioteca: escapados como en JSON y a veces cortados.
+    let casos: [(ResultadoPrueba, &str, &str, &str); 5] = [
+        (
+            ResultadoPrueba::Paso,
+            r##""Set-Location \"D:\\Ejemplo\\app\"; D:\\Ejemplo\\venv\\Scripts\\python.exe -m pytest -q tests\\test_alpha.py tests\\test_beta.py tests\\test_gamma.py -k "##,
+            "conv:codex:s1#m1",
+            "pasó: test_alpha.py, test_beta.py, test_gamma.py (conv:codex:s1#m1)",
+        ),
+        (
+            ResultadoPrueba::Paso,
+            r##""Set-Location \"D:\\Ejemplo\\app\"; D:\\Ejemplo\\venv\\Scripts\\python.exe -m pytest -q tests\\test_alpha.py tests\\test_delta.py te"##,
+            "conv:codex:s1#m2",
+            "pasó: test_alpha.py, test_delta.py (conv:codex:s1#m2)",
+        ),
+        (
+            ResultadoPrueba::NoConcluyente,
+            r##""Set-Location \"D:\\Ejemplo\\app\"; D:\\Ejemplo\\venv\\Scripts\\python.exe -m pytest -q tests\\test_alpha.py tests\\test_beta.py tests\\test_"##,
+            "conv:codex:s1#m3",
+            "no concluyente: test_alpha.py, test_beta.py (conv:codex:s1#m3)",
+        ),
+        (
+            ResultadoPrueba::Paso,
+            r##""Push-Location \"D:\\Ejemplo\\servicio\"\n& \"D:\\Ejemplo\\.venv\\Scripts\\python.exe\" -m unittest discover -p \"test_*modulo*.py\" -q\nPop-Location"##,
+            "conv:codex:s1#m4",
+            "pasó: unittest discover test_*modulo*.py (conv:codex:s1#m4)",
+        ),
+        (
+            ResultadoPrueba::Fallo,
+            r##""Write-Host \"=== WEB TESTS ===\" ; Push-Location \"D:\\Ejemplo\\web\"; npm.cmd test; $rc = $LASTEXITCODE; Pop-Location"##,
+            "conv:codex:s1#m5",
+            "falló: npm test (conv:codex:s1#m5)",
+        ),
+    ];
+    cambio.verificacion.pruebas = casos
+        .iter()
+        .map(|(resultado, que, evidencia, _)| Prueba {
+            que: (*que).into(),
+            donde: "local".into(),
+            resultado: resultado.clone(),
+            evidencia: (*evidencia).into(),
+        })
+        .collect();
+    estado.biblioteca.guardar_cambio(&cambio, "Detalle", "escriba").unwrap();
+
+    let salida = donde_quedamos(&estado, PROYECTO).unwrap();
+    for (_, _, _, esperado) in &casos {
+        assert!(salida.lines().any(|linea| linea.contains(esperado)), "{esperado}:\n{salida}");
+    }
+    assert!(!salida.contains("Set-Location"), "{salida}");
+    assert!(!salida.contains("Push-Location"), "{salida}");
+    assert!(!salida.contains("Pop-Location"), "{salida}");
+    assert!(!salida.contains("Write-Host"), "{salida}");
+    assert!(!salida.contains(r"D:\Ejemplo"), "{salida}");
+    assert!(!salida.contains(r"tests\test_alpha"), "{salida}");
+    assert!(!salida.contains(r"test_delta.py te"), "{salida}");
+    assert!(!salida.contains("python.exe"), "{salida}");
+    assert!(!salida.contains("npm.cmd"), "{salida}");
+}
+
+#[test]
+fn verificacion_mcp_reconstruida_sale_limpia_aunque_su_fuente_sea_un_extracto() {
+    let (_temporal, estado) = entorno(None);
+    let acta = guardar_acta_del_dia(&estado, 5, "Cambio reconstruido limpio", "", "");
+    let mut cambio = cambio_de(&acta, "Cambio reconstruido limpio", &[]);
+    cambio.origen = Origen::Reconstruido;
+    cambio.verificacion.pruebas = vec![Prueba {
+        que: r##""Set-Location \"D:\\Ejemplo\\app\"; D:\\Ejemplo\\venv\\Scripts\\python.exe -m pytest -q tests\\test_alpha.py tests\\test_beta.py"##
+            .into(),
+        donde: "local".into(),
+        resultado: ResultadoPrueba::Paso,
+        // En las reconstruidas la evidencia es el extracto de salida, no una referencia.
+        evidencia: r"D:\Ejemplo\proyecto\tests\test_alpha.py::test_caso PASSED".into(),
+    }];
+    estado.biblioteca.guardar_cambio(&cambio, "Detalle", "escriba").unwrap();
+
+    let salida = donde_quedamos(&estado, PROYECTO).unwrap();
+    assert!(
+        salida.contains("pasó: test_alpha.py, test_beta.py (test_alpha.py::test_caso PASSED)"),
+        "{salida}"
+    );
+    assert!(!salida.contains(r"D:\Ejemplo"), "{salida}");
+    assert!(!salida.contains(r"tests\test_alpha"), "{salida}");
+}
+
+#[test]
+fn ubicacion_muestra_solo_la_carpeta_cuando_no_hay_rama_ni_integracion() {
+    let (_temporal, estado) = entorno(None);
+    let acta = guardar_acta_del_dia(&estado, 5, "Cambio ubicado", "", "");
+    let mut cambio = cambio_de(&acta, "Cambio ubicado", &[]);
+    cambio.ubicacion.rama = None;
+    cambio.ubicacion.integracion = EstadoIntegracion::Desconocido;
+    estado.biblioteca.guardar_cambio(&cambio, "Detalle", "escriba").unwrap();
+
+    let salida = donde_quedamos(&estado, PROYECTO).unwrap();
+    let linea = salida.lines().find(|linea| linea.starts_with(&format!("- {}", cambio.id))).unwrap();
+    assert!(linea.contains("carpeta D:/proyecto · pruebas: pasó"), "{linea}");
+    assert!(!linea.contains("sin rama"), "{linea}");
+    assert!(!linea.contains("integración"), "{linea}");
+    assert!(!linea.contains("desconocido"), "{linea}");
+}
+
+#[test]
+fn ubicacion_muestra_la_rama_y_la_integracion_cuando_se_conocen() {
+    let (_temporal, estado) = entorno(None);
+    let acta = guardar_acta_del_dia(&estado, 5, "Cambio ubicado con rama", "", "");
+    let mut cambio = cambio_de(&acta, "Cambio ubicado con rama", &[]);
+    cambio.ubicacion.rama = Some("rama-ejemplo".into());
+    cambio.ubicacion.integracion = EstadoIntegracion::EnRama;
+    estado.biblioteca.guardar_cambio(&cambio, "Detalle", "escriba").unwrap();
+
+    let salida = donde_quedamos(&estado, PROYECTO).unwrap();
+    let linea = salida.lines().find(|linea| linea.starts_with(&format!("- {}", cambio.id))).unwrap();
+    assert!(
+        linea.contains("carpeta D:/proyecto, rama rama-ejemplo, integración en rama"),
+        "{linea}"
+    );
 }
 
 const CANARIO: &str = "ghp_CANARIOabcdefghijklmnopqrstuvwxyz0123";
