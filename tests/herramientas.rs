@@ -2,7 +2,7 @@ use std::fs;
 use std::marker::PhantomData;
 use std::path::Path;
 use std::process::Command;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use alejandria::app::{self, App};
 use alejandria::biblioteca::Biblioteca;
@@ -495,6 +495,8 @@ fn acta_registrada_por_mcp_sirve_al_escriba() {
         proyectos: cargar_proyectos(estado.biblioteca.raiz()).unwrap(),
         proveedor: proveedor.clone(),
         tope_tokens_diario: 1000,
+        trabajos_simultaneos: 1,
+        avance: Mutex::new(()),
         exclusiones: Exclusiones::desde(&[], temporal.path()).unwrap(),
         datos: temporal.path().to_path_buf(),
     };

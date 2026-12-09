@@ -290,6 +290,8 @@ fn entorno_con(
         proyectos: vec![proyecto],
         proveedor: proveedor.clone(),
         tope_tokens_diario: opciones.tope_tokens_diario,
+        trabajos_simultaneos: 1,
+        avance: Mutex::new(()),
         exclusiones: Exclusiones::desde(&[], temporal.path()).unwrap(),
         datos: temporal.path().to_path_buf(),
     };
@@ -1322,6 +1324,36 @@ fn config_escriba_limite_por_defecto() {
     assert_eq!(config.escriba.unwrap().limite_seg, 300);
 }
 
+#[test]
+fn config_escriba_trabajos_simultaneos_por_defecto_y_valida() {
+    let temporal = TempDir::new().unwrap();
+    let ruta = temporal.path().join("alejandria.toml");
+    let escribir = |extra: &str| {
+        fs::write(
+            &ruta,
+            format!(
+                "[servidor]\ndireccion = \"127.0.0.1:8090\"\n\
+                 [rutas]\ndatos = \"datos\"\n\
+                 [vigilante]\nintervalo_conversaciones_seg = 60\nintervalo_documentos_min = 60\ndias_codex = 3\n\
+                 [fuentes]\nclaude_code = \"~/.claude/projects\"\ncodex = \"~/.codex/sessions\"\n\
+                 [exclusiones]\npatrones = []\npatrones_pruebas = []\n\
+                 [escriba]\nprograma = \"cmd\"\nargumentos = []\nformato = \"texto\"\ncarpeta_trabajo = \".\"\ntope_tokens_diario = 500{extra}"
+            ),
+        )
+        .unwrap();
+    };
+
+    escribir("");
+    assert_eq!(Config::cargar(&ruta).unwrap().escriba.unwrap().trabajos_simultaneos, 1);
+
+    escribir("\ntrabajos_simultaneos = 3");
+    assert_eq!(Config::cargar(&ruta).unwrap().escriba.unwrap().trabajos_simultaneos, 3);
+
+    escribir("\ntrabajos_simultaneos = 0");
+    let error = Config::cargar(&ruta).err().expect("cero trabajos simultáneos se rechaza");
+    assert!(format!("{error:#}").contains("trabajos_simultaneos"), "{error:#}");
+}
+
 fn proveedor_de(programa: &str, argumentos: &[&str], carpeta: &Path, limite_seg: u64) -> ProveedorComando {
     ProveedorComando {
         programa: programa.into(),
@@ -1354,6 +1386,44 @@ fn comando_crea_la_carpeta_de_trabajo_antes_de_ejecutar() {
 
     assert!(respuesta.texto.contains("texto enviado por stdin"));
     assert!(carpeta.is_dir());
+}
+
+#[test]
+fn comando_cada_llamada_usa_su_propia_carpeta() {
+    let _turno = turno_de_procesos();
+    let temporal = TempDir::new().unwrap();
+    let carpeta = temporal.path().join("trabajo");
+    // Un guion que deja una marca en su carpeta de trabajo si no la encuentra y, si la
+    // encuentra, la muestra: dos llamadas a la vez solo devuelven su propia marca si cada
+    // una corrió en una carpeta distinta.
+    let guion = temporal.path().join("marca.cmd");
+    fs::write(
+        &guion,
+        "@echo off\r\nset /p _entrada=\r\nif exist marca.txt (type marca.txt) else (echo %~1 > marca.txt & echo %~1)\r\n",
+    )
+    .unwrap();
+    let ruta_guion = guion.to_string_lossy().into_owned();
+    let proveedores: Vec<Arc<ProveedorComando>> = ["alfa", "beta"]
+        .iter()
+        .map(|token| Arc::new(proveedor_de("cmd", &["/C", ruta_guion.as_str(), token], &carpeta, 10)))
+        .collect();
+
+    let salidas: Vec<String> = std::thread::scope(|hilos| {
+        let manejadores: Vec<_> = proveedores
+            .iter()
+            .map(|proveedor| hilos.spawn(move || proveedor.completar("instrucciones").unwrap().texto))
+            .collect();
+        manejadores.into_iter().map(|manejador| manejador.join().unwrap()).collect()
+    });
+
+    assert!(salidas[0].contains("alfa") && !salidas[0].contains("beta"), "{salidas:?}");
+    assert!(salidas[1].contains("beta") && !salidas[1].contains("alfa"), "{salidas:?}");
+    assert!(!carpeta.join("marca.txt").exists());
+    assert_eq!(
+        fs::read_dir(&carpeta).unwrap().count(),
+        0,
+        "la subcarpeta de cada llamada se borra al terminar"
+    );
 }
 
 #[test]

@@ -14,7 +14,7 @@ use std::collections::HashSet;
 use std::fmt::{self, Write as _};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration as DuracionStd;
 
@@ -65,6 +65,11 @@ pub struct Escriba {
     pub proyectos: Vec<ProyectoConfig>,
     pub proveedor: Arc<dyn Proveedor>,
     pub tope_tokens_diario: u64,
+    /// Cuántos trabajos puede procesar a la vez el trabajador (`correr`).
+    pub trabajos_simultaneos: usize,
+    /// Serializa el avance de las reconstrucciones: dos trabajadores que terminan a la vez no
+    /// deben encolar la fase siguiente dos veces ni cerrarla con un trabajo suyo en curso.
+    pub avance: Mutex<()>,
     pub exclusiones: Exclusiones,
     /// Carpeta de datos: la reconstrucción guarda ahí su plan, sus hechos y sus manifiestos.
     pub datos: PathBuf,
@@ -382,25 +387,32 @@ impl Escriba {
         }
     }
 
-    /// Lanza el hilo del trabajador: un turno cada 5 s. El bucle nunca termina por un error ni
-    /// por un pánico: los anota y sigue con el turno siguiente.
+    /// Lanza `trabajos_simultaneos` hilos trabajadores: un turno cada 5 s por hilo. El bucle
+    /// nunca termina por un error ni por un pánico: los anota y sigue con el turno siguiente.
+    /// Con `1` hay un solo hilo y el comportamiento es el de siempre; con más, cada hilo toma
+    /// trabajos que no chocan con los que ya van en curso (`Indice::tomar_trabajo`).
     pub fn correr(self: Arc<Self>) {
-        let resultado = thread::Builder::new()
-            .name("escriba".into())
-            .spawn(move || loop {
-                let turno = panic::catch_unwind(AssertUnwindSafe(|| self.procesar_siguiente(Utc::now())));
-                match turno {
-                    Ok(Ok(_)) => {}
-                    Ok(Err(error)) => tracing::error!("Falló el trabajador del escriba: {error:#}"),
-                    Err(carga) => tracing::error!(
-                        "El trabajador del escriba entró en pánico: {}",
-                        mensaje_de_panico(carga.as_ref())
-                    ),
-                }
-                thread::sleep(DuracionStd::from_secs(5));
-            });
-        if let Err(error) = resultado {
-            tracing::error!("No se pudo iniciar el hilo del escriba: {error}");
+        for indice_hilo in 0..self.trabajos_simultaneos.max(1) {
+            let escriba = Arc::clone(&self);
+            let resultado = thread::Builder::new()
+                .name(format!("escriba-{indice_hilo}"))
+                .spawn(move || loop {
+                    let turno = panic::catch_unwind(AssertUnwindSafe(|| {
+                        escriba.procesar_siguiente(Utc::now())
+                    }));
+                    match turno {
+                        Ok(Ok(_)) => {}
+                        Ok(Err(error)) => tracing::error!("Falló el trabajador del escriba: {error:#}"),
+                        Err(carga) => tracing::error!(
+                            "El trabajador del escriba entró en pánico: {}",
+                            mensaje_de_panico(carga.as_ref())
+                        ),
+                    }
+                    thread::sleep(DuracionStd::from_secs(5));
+                });
+            if let Err(error) = resultado {
+                tracing::error!("No se pudo iniciar el hilo del escriba: {error}");
+            }
         }
     }
 
@@ -490,6 +502,18 @@ impl Escriba {
     }
 
     fn avanzar_reconstruccion(&self, slug: &str) -> Result<usize> {
+        // Dos trabajadores que terminan a la vez no avanzan a la vez: el candado serializa el
+        // cierre de fase y el encolado de la siguiente, para que nada se encole dos veces.
+        let _candado = self.avance.lock().unwrap_or_else(|error| {
+            tracing::error!("Se recuperó el candado del avance de reconstrucciones envenenado");
+            error.into_inner()
+        });
+        // Mientras quede un trabajo de esta reconstrucción en curso, su fase no se cierra: el
+        // trabajador que termine el último la encontrará sin ninguno en curso. Si este avance
+        // falla, lo reintentan el arranque del servidor y el barrido periódico.
+        if self.indice.trabajo_de_reconstruccion_en_curso(slug)? {
+            return Ok(0);
+        }
         let proyectos = self.proyectos_actuales()?;
         let configuracion = Self::proyecto(&proyectos, slug)?;
         reconstruccion::avanzar(&self.indice, configuracion, &self.datos)
@@ -561,12 +585,13 @@ impl Escriba {
     /// Llama a `reconstruccion::avanzar` para cada proyecto configurado y devuelve cuántos
     /// trabajos encoló. Repara un plan que quedó sin trabajo vivo: el servidor se detuvo entre
     /// terminar un trabajo y avanzar, `avanzar` falló o el último trabajo de una fase se quedó sin
-    /// reintentos. Los planes sin aprobar o terminados no encolan nada. Un proyecto que falla se
-    /// anota y no detiene a los demás.
+    /// reintentos. Los planes sin aprobar o terminados no encolan nada, y un proyecto con un
+    /// trabajo de reconstrucción en curso tampoco avanza: no hay nada que reparar mientras hay
+    /// trabajo vivo. Un proyecto que falla se anota y no detiene a los demás.
     pub fn avanzar_reconstrucciones(&self) -> Result<usize> {
         let mut encolados = 0;
         for proyecto in self.proyectos_actuales()? {
-            match reconstruccion::avanzar(&self.indice, &proyecto, &self.datos) {
+            match self.avanzar_reconstruccion(&proyecto.slug) {
                 Ok(cantidad) => encolados += cantidad,
                 Err(error) => tracing::error!(
                     proyecto = %proyecto.slug,

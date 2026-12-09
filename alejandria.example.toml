@@ -75,3 +75,7 @@ carpeta_trabajo = "datos/escriba/trabajo"
 limite_seg = 300
 # Daily token cap for the scribe (input + output).
 tope_tokens_diario = 2000000
+# How many scribe jobs may run at the same time (1 = one at a time, as always).
+# Jobs that would write the same file still run one at a time; reconstructions (reading batches
+# and assembly objectives) are where raising this to 3 or 4 pays off.
+trabajos_simultaneos = 1

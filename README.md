@@ -382,6 +382,14 @@ make progress. The `reconstruir` commands only plan, approve and report; they ca
    phases: component pages, the card, the timeline month by month, and ideas and decisions. Session records
    and cards go ahead of reconstruction jobs in the queue.
 
+**Parallel jobs.** By default the scribe processes one job at a time. `trabajos_simultaneos` in the
+`[escriba]` table (default `1`) lets it process up to that many jobs at once: set it to 3 or 4 and a
+reconstruction's reading batches and assembly objectives run in parallel and finish roughly that many times
+sooner, producing the same library. Jobs that would write the same file or page (two jobs for the same
+project card, the same component page or the same assembly group, for example) still never overlap. The
+approved reconstruction budget and the daily token cap are checked before every provider call, so with
+parallel jobs they can only be exceeded by what the calls already in flight spend.
+
 To follow the progress, run `alejandria reconstruir my-project`, or `alejandria estado`, which also counts the
 pending and failed jobs, shows today's usage and prints one progress line per reconstruction:
 

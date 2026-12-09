@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
 use crate::escriba::proveedor::FormatoSalida;
@@ -29,10 +29,16 @@ pub struct ConfigEscriba {
     #[serde(default = "limite_seg_por_defecto")]
     pub limite_seg: u64,
     pub tope_tokens_diario: u64,
+    #[serde(default = "trabajos_simultaneos_por_defecto")]
+    pub trabajos_simultaneos: usize,
 }
 
 fn limite_seg_por_defecto() -> u64 {
     300
+}
+
+fn trabajos_simultaneos_por_defecto() -> usize {
+    1
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -76,7 +82,14 @@ impl Config {
     pub fn cargar(ruta: &Path) -> Result<Config> {
         let texto = fs::read_to_string(ruta)
             .with_context(|| format!("leer configuración {}", ruta.display()))?;
-        toml::from_str(&texto).with_context(|| format!("interpretar configuración {}", ruta.display()))
+        let config: Config =
+            toml::from_str(&texto).with_context(|| format!("interpretar configuración {}", ruta.display()))?;
+        if let Some(escriba) = &config.escriba
+            && escriba.trabajos_simultaneos == 0
+        {
+            bail!("trabajos_simultaneos debe ser al menos 1");
+        }
+        Ok(config)
     }
 
     pub fn resolver(&self, raiz: &Path, hogar: &Path, valor: &str) -> PathBuf {

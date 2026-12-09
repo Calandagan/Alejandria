@@ -665,6 +665,70 @@ impl Proveedor for Guion {
     }
 }
 
+/// Proveedor que tarda `retardo` en responder y anota cuánto tardó cada llamada y cuántas
+/// había a la vez. Responde a la lectura citando la primera referencia del material.
+struct ProveedorLento {
+    retardo: std::time::Duration,
+    en_curso: Mutex<i32>,
+    maximo: Mutex<i32>,
+    intervalos: Mutex<Vec<(std::time::Instant, std::time::Instant)>>,
+}
+
+impl ProveedorLento {
+    fn nuevo(retardo: std::time::Duration) -> Arc<ProveedorLento> {
+        Arc::new(ProveedorLento {
+            retardo,
+            en_curso: Mutex::new(0),
+            maximo: Mutex::new(0),
+            intervalos: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn maximo(&self) -> i32 {
+        *self.maximo.lock().unwrap()
+    }
+
+    fn intervalos(&self) -> Vec<(std::time::Instant, std::time::Instant)> {
+        self.intervalos.lock().unwrap().clone()
+    }
+}
+
+impl Proveedor for ProveedorLento {
+    fn nombre(&self) -> String {
+        "lento".to_owned()
+    }
+
+    fn completar(&self, instrucciones: &str) -> anyhow::Result<Respuesta> {
+        {
+            let mut en_curso = self.en_curso.lock().unwrap();
+            *en_curso += 1;
+            let mut maximo = self.maximo.lock().unwrap();
+            *maximo = (*maximo).max(*en_curso);
+        }
+        let inicio = std::time::Instant::now();
+        std::thread::sleep(self.retardo);
+        let fin = std::time::Instant::now();
+        *self.en_curso.lock().unwrap() -= 1;
+        self.intervalos.lock().unwrap().push((inicio, fin));
+        let material = instrucciones
+            .split_once("Material del lote:\n")
+            .map_or(instrucciones, |(_, material)| material);
+        let digito = material
+            .split("conv:codex:s1#m")
+            .nth(1)
+            .and_then(|resto| resto.chars().next())
+            .ok_or_else(|| anyhow::anyhow!("el material no trae referencias de la conversación"))?;
+        Ok(Respuesta {
+            texto: respuesta_citando(&format!("conv:codex:s1#m{digito}")),
+            uso: Uso {
+                tokens_entrada: 10,
+                tokens_salida: 0,
+                costo_usd: None,
+            },
+        })
+    }
+}
+
 const PROYECTO_COMPONENTES: &str = r#"
 nombre = "Demo"
 slug = "demo"
@@ -737,6 +801,8 @@ fn taller_con_proyecto(
         proyectos: vec![proyecto.clone()],
         proveedor: proveedor.clone(),
         tope_tokens_diario: 100_000_000,
+        trabajos_simultaneos: 1,
+        avance: Mutex::new(()),
         exclusiones: Exclusiones::desde(&[], temporal.path()).unwrap(),
         datos: datos.clone(),
     };
@@ -1043,6 +1109,138 @@ fn aprobar_dos_veces_no_duplica_trabajos() {
     let plan = cargar_plan(&taller.datos, "demo").unwrap().unwrap();
     assert_eq!(plan.aprobado_tokens, Some(2_000));
     assert_eq!(plan.aprobado, Some(primera));
+}
+
+/// Deja el lote `L0001` leído en el disco y su trabajo terminado, sin avanzar la fase.
+fn lote_leido_sin_avanzar(taller: &Taller) -> alejandria::indice::Trabajo {
+    let indice = &taller.escriba.indice;
+    assert_eq!(aprobar(indice, &taller.proyecto, &taller.datos, 1_000_000, Utc::now()).unwrap(), 1);
+    let trabajo = indice.tomar_trabajo(Utc::now()).unwrap().unwrap();
+    assert_eq!(trabajo.objetivo, "L0001");
+    guardar_hechos(
+        &taller.datos,
+        "demo",
+        "L0001",
+        &[hecho(TipoHecho::Cambio, "2026-01-01", "Motor nuevo", &["motor"])],
+    )
+    .unwrap();
+    trabajo
+}
+
+#[test]
+fn avanzar_no_cierra_la_fase_mientras_queda_un_trabajo_en_curso() {
+    let taller = taller(&[(1, 1)], Vec::new());
+    let indice = &taller.escriba.indice;
+    let trabajo = lote_leido_sin_avanzar(&taller);
+
+    // Aunque el lote ya tiene sus hechos, su trabajo sigue en curso: la fase no se cierra y no
+    // se encola el armado.
+    assert_eq!(taller.escriba.avanzar_reconstrucciones().unwrap(), 0);
+    assert_eq!(indice.trabajos_pendientes().unwrap(), 0);
+
+    indice
+        .terminar_trabajo(trabajo.id, &Uso {
+            tokens_entrada: 0,
+            tokens_salida: 0,
+            costo_usd: None,
+        })
+        .unwrap();
+    assert_eq!(taller.escriba.avanzar_reconstrucciones().unwrap(), 1);
+    assert_eq!(indice.trabajos_pendientes().unwrap(), 1);
+}
+
+#[test]
+fn avanzar_a_la_vez_encola_la_siguiente_fase_una_sola_vez() {
+    let taller = taller(&[(1, 1)], Vec::new());
+    let indice = &taller.escriba.indice;
+    let trabajo = lote_leido_sin_avanzar(&taller);
+    indice
+        .terminar_trabajo(trabajo.id, &Uso {
+            tokens_entrada: 0,
+            tokens_salida: 0,
+            costo_usd: None,
+        })
+        .unwrap();
+
+    // Como si hubieran terminado dos trabajos a la vez: entre los dos avances solo se encola
+    // una vez el objetivo de la fase siguiente.
+    let resultados: Vec<usize> = std::thread::scope(|hilos| {
+        let primero = hilos.spawn(|| taller.escriba.avanzar_reconstrucciones().unwrap());
+        let segundo = taller.escriba.avanzar_reconstrucciones().unwrap();
+        vec![primero.join().unwrap(), segundo]
+    });
+    assert_eq!(resultados.iter().sum::<usize>(), 1, "{resultados:?}");
+    assert_eq!(indice.trabajos_pendientes().unwrap(), 1);
+}
+
+/// Espera a que los lotes dados tengan sus hechos guardados, con un plazo amplio.
+fn esperar_lotes(datos: &Path, lotes: &[&str]) {
+    let inicio = std::time::Instant::now();
+    while !lotes.iter().all(|lote| ruta_hechos(datos, lote).is_file()) {
+        assert!(
+            inicio.elapsed() < std::time::Duration::from_secs(30),
+            "los lotes {lotes:?} no se leyeron"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn tres_lotes_se_procesan_a_la_vez_con_tres_trabajadores() {
+    let mut taller = taller(&[(1, 1), (2, 2), (3, 3)], Vec::new());
+    let lento = ProveedorLento::nuevo(std::time::Duration::from_millis(1_200));
+    taller.escriba.proveedor = lento.clone();
+    taller.escriba.trabajos_simultaneos = 3;
+    let datos = taller.datos.clone();
+    assert_eq!(
+        aprobar(&taller.escriba.indice, &taller.proyecto, &taller.datos, 1_000_000, Utc::now()).unwrap(),
+        3
+    );
+    let escriba = Arc::new(taller.escriba);
+
+    let inicio = std::time::Instant::now();
+    Arc::clone(&escriba).correr();
+    esperar_lotes(&datos, &["L0001", "L0002", "L0003"]);
+    let tardado = inicio.elapsed();
+
+    let intervalos = lento.intervalos();
+    assert_eq!(intervalos.len(), 3, "{intervalos:?}");
+    assert!(lento.maximo() >= 2, "máximo de llamadas a la vez: {}", lento.maximo());
+    let inicio_comun = intervalos.iter().map(|(inicio, _)| *inicio).max().unwrap();
+    let fin_comun = intervalos.iter().map(|(_, fin)| *fin).min().unwrap();
+    assert!(inicio_comun < fin_comun, "los intervalos no se solapan: {intervalos:?}");
+    // En serie, tres llamadas de 1200 ms pasarían de 3600 ms, más dos esperas de 5 s entre
+    // turnos del único trabajador. El margen es amplio a propósito: con la suite entera
+    // corriendo a la vez, los hilos se reparten la máquina y todo tarda más.
+    assert!(
+        tardado < std::time::Duration::from_millis(6_000),
+        "tardó {tardado:?} en leer tres lotes"
+    );
+}
+
+#[test]
+fn con_un_trabajador_los_lotes_no_se_solapan() {
+    let mut taller = taller(&[(1, 1), (2, 2)], Vec::new());
+    let lento = ProveedorLento::nuevo(std::time::Duration::from_millis(600));
+    taller.escriba.proveedor = lento.clone();
+    taller.escriba.trabajos_simultaneos = 1;
+    let datos = taller.datos.clone();
+    assert_eq!(
+        aprobar(&taller.escriba.indice, &taller.proyecto, &taller.datos, 1_000_000, Utc::now()).unwrap(),
+        2
+    );
+    let escriba = Arc::new(taller.escriba);
+
+    Arc::clone(&escriba).correr();
+    esperar_lotes(&datos, &["L0001", "L0002"]);
+
+    assert_eq!(lento.maximo(), 1);
+    let intervalos = lento.intervalos();
+    assert_eq!(intervalos.len(), 2, "{intervalos:?}");
+    assert!(
+        intervalos[0].1 <= intervalos[1].0,
+        "con un trabajador las llamadas no deben solaparse: {intervalos:?}"
+    );
 }
 
 fn hecho(tipo: TipoHecho, fecha: &str, titulo: &str, componentes: &[&str]) -> Hecho {

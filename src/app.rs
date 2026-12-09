@@ -1,6 +1,6 @@
 use std::fs;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
 use axum::Router;
@@ -98,6 +98,12 @@ pub fn armar(
             .as_ref()
             .map(|escriba| escriba.tope_tokens_diario)
             .unwrap_or(2_000_000),
+        trabajos_simultaneos: config
+            .escriba
+            .as_ref()
+            .map(|escriba| escriba.trabajos_simultaneos)
+            .unwrap_or(1),
+        avance: Mutex::new(()),
         exclusiones,
         datos,
     });

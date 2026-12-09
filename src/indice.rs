@@ -522,22 +522,44 @@ impl Indice {
         )?)
     }
 
-    /// Toma el pendiente elegible más antiguo. Las actas y las fichas van antes que la
-    /// reconstrucción: una reconstrucción larga no debe demorar el día a día.
+    /// Toma el pendiente elegible más antiguo que no choque con ninguno de los que ya están
+    /// en curso. Las actas y las fichas van antes que la reconstrucción: una reconstrucción
+    /// larga no debe demorar el día a día. Un trabajo que choca se salta (no bloquea a los
+    /// demás) y queda para quien quede libre cuando el que lo bloquea termine.
     pub fn tomar_trabajo(&self, ahora: DateTime<Utc>) -> Result<Option<Trabajo>> {
         let mut conexion = self.conexion()?;
         let transaccion = conexion.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let en_curso: Vec<(TipoTrabajo, String, String)> = {
+            let mut consulta = transaccion.prepare(
+                "SELECT tipo, proyecto, objetivo FROM trabajos WHERE estado = 'en_curso'",
+            )?;
+            let filas = consulta.query_map([], |fila| {
+                Ok((leer_enum(fila, 0)?, fila.get(1)?, fila.get(2)?))
+            })?;
+            filas.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let candidatas: Vec<Trabajo> = {
+            let mut consulta = transaccion.prepare(
+                "SELECT id, tipo, proyecto, objetivo, intentos, esperas_frescura FROM trabajos
+                 WHERE estado = 'pendiente'
+                   AND (proximo_intento IS NULL OR proximo_intento <= ?1)
+                 ORDER BY CASE WHEN tipo LIKE 'reconstruir_%' THEN 1 ELSE 0 END, creado, id",
+            )?;
+            let filas = consulta.query_map([fecha_utc(ahora)], leer_trabajo)?;
+            filas.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let Some(candidata) = candidatas.into_iter().find(|candidata| {
+            let suya = (candidata.tipo, candidata.proyecto.clone(), candidata.objetivo.clone());
+            !en_curso.iter().any(|otro| chocan(&suya, otro))
+        }) else {
+            transaccion.commit()?;
+            return Ok(None);
+        };
         let trabajo = transaccion
             .query_row(
-                "UPDATE trabajos SET estado = 'en_curso'
-                 WHERE id = (
-                    SELECT id FROM trabajos WHERE estado = 'pendiente'
-                       AND (proximo_intento IS NULL OR proximo_intento <= ?1)
-                    ORDER BY CASE WHEN tipo LIKE 'reconstruir_%' THEN 1 ELSE 0 END, creado, id
-                    LIMIT 1
-                 )
+                "UPDATE trabajos SET estado = 'en_curso' WHERE id = ?1
                  RETURNING id, tipo, proyecto, objetivo, intentos, esperas_frescura",
-                [fecha_utc(ahora)],
+                [candidata.id],
                 leer_trabajo,
             )
             .optional()?;
@@ -960,6 +982,95 @@ fn leer_trabajo(fila: &Row<'_>) -> rusqlite::Result<Trabajo> {
         objetivo: fila.get(3)?,
         intentos: fila.get(4)?,
         esperas_frescura: fila.get(5)?,
+    })
+}
+
+/// Si dos trabajos no pueden correr a la vez porque escribirían lo mismo o uno leería lo que
+/// el otro todavía está escribiendo. Trabajos de proyectos distintos nunca chocan: escriben en
+/// carpetas y documentos distintos. Dentro de un proyecto chocan:
+///
+/// - el mismo trabajo (mismo tipo y objetivo): el mismo archivo y el mismo documento;
+/// - un acta con una actualización de componente: el acta encola la actualización al terminar
+///   de escribir su cambio, y la actualización trabaja con la lista de cambios que haya al
+///   empezar; solapadas, la actualización miraría la lista sin el cambio del acta en curso;
+/// - la ficha y el objetivo `ficha` del armado: el mismo `FICHA.md`;
+/// - una actualización de componente y el armado de su página: el mismo archivo;
+/// - la lectura y cualquier objetivo de armado: el armado lee todos los hechos y la lectura
+///   todavía puede escribir los de un lote en curso;
+/// - dos objetivos de armado del mismo grupo (`linea:` del mismo mes, `ideas:` o
+///   `decisiones:` del mismo grupo): podrían escribir el mismo documento, y al reintentar uno
+///   podría borrar lo escrito por el otro.
+///
+/// El resto sí puede correr en paralelo: lotes distintos escriben hechos distintos, y páginas,
+/// meses, grupos y tipos de documento distintos no se pisan.
+fn chocan(
+    a: &(TipoTrabajo, String, String),
+    b: &(TipoTrabajo, String, String),
+) -> bool {
+    let (tipo_a, proyecto_a, objetivo_a) = a;
+    let (tipo_b, proyecto_b, objetivo_b) = b;
+    if proyecto_a != proyecto_b {
+        return false;
+    }
+    if tipo_a == tipo_b && objetivo_a == objetivo_b {
+        return true;
+    }
+    use TipoTrabajo::*;
+    match (*tipo_a, *tipo_b) {
+        (ProcesarActa, ActualizarComponente) | (ActualizarComponente, ProcesarActa) => true,
+        (Ficha, ReconstruirArmado) => objetivo_b == "ficha",
+        (ReconstruirArmado, Ficha) => objetivo_a == "ficha",
+        (ActualizarComponente, ReconstruirArmado) => {
+            *objetivo_b == format!("componente:{objetivo_a}")
+        }
+        (ReconstruirArmado, ActualizarComponente) => {
+            *objetivo_a == format!("componente:{objetivo_b}")
+        }
+        (ReconstruirLectura, ReconstruirArmado) | (ReconstruirArmado, ReconstruirLectura) => {
+            true
+        }
+        (ReconstruirArmado, ReconstruirArmado) => chocan_armado(objetivo_a, objetivo_b),
+        _ => false,
+    }
+}
+
+/// Si dos objetivos de armado del mismo proyecto pueden pisarse los documentos que escriben:
+/// las líneas del mismo mes (incluidas sus partes) y los grupos de ideas o de decisiones con
+/// el mismo nombre (también en partes). Todo lo demás —otro mes, otro grupo, otro tipo—
+/// escribe en archivos e ids distintos.
+fn chocan_armado(a: &str, b: &str) -> bool {
+    if let (Some(mes_a), Some(mes_b)) = (mes_de_linea(a), mes_de_linea(b)) {
+        return mes_a == mes_b;
+    }
+    ["ideas:", "decisiones:"].iter().any(|prefijo| {
+        matches!((grupo_de(a, prefijo), grupo_de(b, prefijo)), (Some(ga), Some(gb)) if ga == gb)
+    })
+}
+
+/// El mes `AAAA-MM` de un objetivo `linea:<mes>` o `linea:<mes>:<parte>`.
+fn mes_de_linea(objetivo: &str) -> Option<&str> {
+    objetivo
+        .strip_prefix("linea:")
+        .and_then(|resto| resto.split(':').next())
+        .filter(|mes| !mes.is_empty())
+}
+
+/// El grupo de un objetivo `<prefijo><grupo>` o `<prefijo><grupo>:<parte>`, con `prefijo`
+/// terminando en `:`. Es el mismo corte que hace la reconstrucción al despachar el objetivo.
+fn grupo_de<'a>(objetivo: &'a str, prefijo: &str) -> Option<&'a str> {
+    let resto = objetivo.strip_prefix(prefijo)?;
+    if resto.is_empty() {
+        return None;
+    }
+    Some(match resto.rsplit_once(':') {
+        Some((grupo, parte))
+            if !grupo.is_empty()
+                && !parte.is_empty()
+                && parte.bytes().all(|byte| byte.is_ascii_digit()) =>
+        {
+            grupo
+        }
+        _ => resto,
     })
 }
 

@@ -3,6 +3,7 @@ use std::fmt;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
@@ -25,6 +26,7 @@ const TOPE_STDERR: u64 = 1024 * 1024;
 const PLAZO_LECTORES: Duration = Duration::from_secs(5);
 const LINEAS_DE_ERROR: usize = 20;
 const CARACTERES_DE_ERROR: usize = 4_000;
+static CONTADOR_SUBCARPETAS: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -144,15 +146,40 @@ impl ProveedorComando {
         }
     }
 
-    fn ejecutar(&self, instrucciones: &str) -> Result<(String, bool)> {
+    /// La subcarpeta propia de esta llamada, dentro de `carpeta_trabajo`, y su limpieza. Cada
+    /// llamada corre en una carpeta distinta para que dos proveedores simultáneos no vean los
+    /// archivos del otro; al soltar la limpieza, la subcarpeta se borra entera.
+    fn carpeta_de_llamada(&self) -> Result<(PathBuf, CarpetaTemporal)> {
         fs::create_dir_all(&self.carpeta_trabajo).with_context(|| {
             format!("crear la carpeta de trabajo del proveedor: {}", self.carpeta_trabajo.display())
         })?;
+        for _ in 0..100 {
+            let numero = CONTADOR_SUBCARPETAS.fetch_add(1, Ordering::Relaxed);
+            let ruta = self
+                .carpeta_trabajo
+                .join(format!("llamada-{}-{numero}", std::process::id()));
+            match fs::create_dir(&ruta) {
+                Ok(()) => return Ok((ruta.clone(), CarpetaTemporal { ruta })),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => {
+                    return Err(error).with_context(|| {
+                        format!("crear la subcarpeta de trabajo del proveedor: {}", ruta.display())
+                    });
+                }
+            }
+        }
+        bail!("no se pudo reservar una subcarpeta de trabajo junto a {}", self.carpeta_trabajo.display())
+    }
+
+    fn ejecutar(&self, instrucciones: &str) -> Result<(String, bool)> {
+        // La limpieza se declara antes que el grupo de procesos: al salir de `ejecutar` se
+        // suelta después que él, con el proveedor y su árbol ya cerrados.
+        let (carpeta_trabajo, _limpieza) = self.carpeta_de_llamada()?;
         let instrucciones = Filtro::nuevo().filtrar(instrucciones).texto;
         let mut comando = Command::new(&self.programa);
         comando
             .args(&self.argumentos)
-            .current_dir(&self.carpeta_trabajo)
+            .current_dir(&carpeta_trabajo)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -256,6 +283,23 @@ impl ProveedorComando {
             );
         }
         Ok((String::from_utf8_lossy(&salida.bytes).into_owned(), stderr_indisponible))
+    }
+}
+
+/// Una subcarpeta de trabajo por llamada: existe mientras dura la llamada y se borra al
+/// soltarla, también si la llamada sale por error.
+struct CarpetaTemporal {
+    ruta: PathBuf,
+}
+
+impl Drop for CarpetaTemporal {
+    fn drop(&mut self) {
+        if let Err(error) = fs::remove_dir_all(&self.ruta) {
+            tracing::warn!(
+                ruta = %self.ruta.display(),
+                "No se pudo borrar la subcarpeta de trabajo del proveedor: {error}"
+            );
+        }
     }
 }
 

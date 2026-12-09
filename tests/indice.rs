@@ -691,3 +691,89 @@ fn actualizar_componente_tiene_la_prioridad_de_las_actas() {
     assert_eq!((primero.tipo, primero.objetivo.as_str()), (TipoTrabajo::ActualizarComponente, "motor"));
     assert_eq!((segundo.tipo, segundo.objetivo.as_str()), (TipoTrabajo::ReconstruirLectura, "L0001"));
 }
+
+const USO_VACIO: Uso = Uso {
+    tokens_entrada: 0,
+    tokens_salida: 0,
+    costo_usd: None,
+};
+
+#[test]
+fn tomar_trabajo_salta_lo_que_choca_con_uno_en_curso() {
+    let (_dir, indice) = indice_temporal();
+    let ficha = indice.encolar(TipoTrabajo::Ficha, "demo", "demo").unwrap();
+    let armado_ficha = indice
+        .encolar(TipoTrabajo::ReconstruirArmado, "demo", "ficha")
+        .unwrap();
+    let lote1 = indice
+        .encolar(TipoTrabajo::ReconstruirLectura, "demo", "L0001")
+        .unwrap();
+    let lote2 = indice
+        .encolar(TipoTrabajo::ReconstruirLectura, "demo", "L0002")
+        .unwrap();
+
+    // La ficha sale primero (las fichas van antes que la reconstrucción).
+    assert_eq!(indice.tomar_trabajo(Utc::now()).unwrap().unwrap().id, ficha);
+    // La ficha del armado escribe el mismo archivo que la ficha en curso: se salta. Los lotes de
+    // lectura no chocan entre sí ni con la ficha, así que pueden salir a la vez.
+    assert_eq!(indice.tomar_trabajo(Utc::now()).unwrap().unwrap().id, lote1);
+    assert_eq!(indice.tomar_trabajo(Utc::now()).unwrap().unwrap().id, lote2);
+    assert!(
+        indice.tomar_trabajo(Utc::now()).unwrap().is_none(),
+        "la ficha de armado choca con la ficha en curso"
+    );
+    // Con la ficha terminada, el armado sigue chocando con la lectura en curso: lee todos los
+    // hechos, y un lote en curso todavía puede escribir los suyos.
+    indice.terminar_trabajo(ficha, &USO_VACIO).unwrap();
+    assert!(indice.tomar_trabajo(Utc::now()).unwrap().is_none());
+    indice.terminar_trabajo(lote1, &USO_VACIO).unwrap();
+    indice.terminar_trabajo(lote2, &USO_VACIO).unwrap();
+    assert_eq!(
+        indice.tomar_trabajo(Utc::now()).unwrap().unwrap().id,
+        armado_ficha
+    );
+}
+
+#[test]
+fn tomar_trabajo_no_solapa_actualizar_componente_con_un_acta_ni_con_su_pagina() {
+    let (_dir, indice) = indice_temporal();
+    let acta = indice
+        .encolar(TipoTrabajo::ProcesarActa, "demo", "A-1")
+        .unwrap();
+    let actualizar = indice
+        .encolar(TipoTrabajo::ActualizarComponente, "demo", "motor")
+        .unwrap();
+    let pagina = indice
+        .encolar(TipoTrabajo::ReconstruirArmado, "demo", "componente:motor")
+        .unwrap();
+    let otra_pagina = indice
+        .encolar(TipoTrabajo::ReconstruirArmado, "demo", "componente:interfaz")
+        .unwrap();
+
+    // El acta se toma primero, por orden de creación entre los de su prioridad.
+    assert_eq!(indice.tomar_trabajo(Utc::now()).unwrap().unwrap().id, acta);
+    // Actualizar el componente no puede solaparse con el acta: su foto de los cambios y el
+    // encolado que hace el acta se pisarían. Las páginas de otros componentes sí pueden salir.
+    assert_eq!(indice.tomar_trabajo(Utc::now()).unwrap().unwrap().id, pagina);
+    assert_eq!(
+        indice.tomar_trabajo(Utc::now()).unwrap().unwrap().id,
+        otra_pagina
+    );
+    assert!(indice.tomar_trabajo(Utc::now()).unwrap().is_none());
+    // Terminado el acta, actualizar sigue chocando con la página de su componente en curso.
+    indice.terminar_trabajo(acta, &USO_VACIO).unwrap();
+    assert!(indice.tomar_trabajo(Utc::now()).unwrap().is_none());
+    indice.terminar_trabajo(pagina, &USO_VACIO).unwrap();
+    assert_eq!(
+        indice.tomar_trabajo(Utc::now()).unwrap().unwrap().id,
+        actualizar
+    );
+    // Otro proyecto nunca choca: sus archivos son otros.
+    let acta_otra = indice
+        .encolar(TipoTrabajo::ProcesarActa, "otro", "A-1")
+        .unwrap();
+    assert_eq!(
+        indice.tomar_trabajo(Utc::now()).unwrap().unwrap().id,
+        acta_otra
+    );
+}
