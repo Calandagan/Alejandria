@@ -42,7 +42,7 @@ struct BuscarParametros {
     consulta: String,
     /// Nombre o slug del proyecto que se desea limitar.
     proyecto: Option<String>,
-    /// Tipo: acta, cambio, ficha, conversacion o doc_proyecto.
+    /// Tipo: acta, cambio, ficha, conversacion, doc_proyecto, idea, decision o componente.
     tipo: Option<String>,
     /// Herramienta que registró el documento.
     agente: Option<String>,
@@ -63,8 +63,9 @@ struct DondeQuedamosParametros {
 
 #[derive(Deserialize, JsonSchema)]
 struct LeerParametros {
-    /// Id del documento (A-…, C-…, FICHA:<slug>, conv:<herramienta>:<sesion> con #m<n>
-    /// opcional, doc:<ruta>) o la ruta absoluta de un documento.
+    /// Id del documento (A-…, C-…, I-…, D-…, COMP:<slug>:<componente>, FICHA:<slug>,
+    /// conv:<herramienta>:<sesion> con #m<n> opcional, doc:<ruta>) o la ruta absoluta de un
+    /// documento.
     // `id` era el nombre anterior; la spec dice `id_o_ruta`.
     #[serde(alias = "id")]
     id_o_ruta: String,
@@ -113,7 +114,7 @@ impl Servidor {
         ejecutar_en_bloqueante(move || herramientas::proyectos(&estado)).await
     }
 
-    #[tool(description = "Muestra la ficha, los últimos cambios y los pendientes del proyecto.")]
+    #[tool(description = "Muestra la ficha, los componentes con página, los últimos cambios, los pendientes y las ideas a medias del proyecto.")]
     async fn donde_quedamos(
         &self,
         Parameters(parametros): Parameters<DondeQuedamosParametros>,
@@ -125,7 +126,7 @@ impl Servidor {
         .await
     }
 
-    #[tool(description = "Busca actas, cambios, fichas, conversaciones y documentos.")]
+    #[tool(description = "Busca actas, cambios, ideas, decisiones, componentes, fichas, conversaciones y documentos.")]
     async fn buscar(
         &self,
         Parameters(parametros): Parameters<BuscarParametros>,
@@ -270,8 +271,11 @@ fn parsear_tipo(tipo: &str) -> anyhow::Result<TipoDoc> {
         "ficha" => Ok(TipoDoc::Ficha),
         "conversacion" | "conversación" => Ok(TipoDoc::Conversacion),
         "doc_proyecto" => Ok(TipoDoc::DocProyecto),
+        "idea" => Ok(TipoDoc::Idea),
+        "decision" | "decisión" => Ok(TipoDoc::Decision),
+        "componente" => Ok(TipoDoc::Componente),
         _ => anyhow::bail!(
-            "Tipo de documento inválido: usa acta, cambio, ficha, conversacion o doc_proyecto."
+            "Tipo de documento inválido: usa acta, cambio, ficha, conversacion, doc_proyecto, idea, decision o componente."
         ),
     }
 }

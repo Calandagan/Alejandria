@@ -6,12 +6,13 @@ use alejandria::biblioteca::Biblioteca;
 use alejandria::conversaciones::{Conversacion, Mensaje, Rol, guardar_copia};
 use alejandria::indice::{DocIndexado, Indice, TipoDoc, TipoTrabajo};
 use alejandria::modelo::{
-    Acta, Agente, Cambio, EstadoIntegracion, Origen, Prueba, ResultadoPrueba, Ubicacion,
-    Verificacion,
+    Acta, Agente, Cambio, Decision, EstadoDecision, EstadoIdea, EstadoIntegracion, Idea, Origen,
+    PaginaComponente, Prueba, ResultadoPrueba, Ubicacion, Verificacion,
 };
 use alejandria::secretos::{Exclusiones, Filtro};
+use alejandria::servicio::herramientas::{doc_de_componente, doc_de_decision, doc_de_idea};
 use alejandria::servicio::{herramientas::Estado, web::ruta_web};
-use chrono::Utc;
+use chrono::{DateTime, TimeZone, Utc};
 use tempfile::TempDir;
 use tower::ServiceExt;
 
@@ -62,7 +63,83 @@ impl Banco {
             .unwrap();
         (status, String::from_utf8(cuerpo.to_vec()).unwrap())
     }
+
+    /// Envía un formulario con las cabeceras dadas, sin agregar ninguna por su cuenta.
+    async fn post(&self, uri: &str, cabeceras: &[(&str, &str)], formulario: &str) -> Respuesta {
+        self.enviar(ruta_web(self.estado.clone()), uri, cabeceras, formulario).await
+    }
+
+    /// Un formulario que viene de una página de este mismo servidor, como lo manda un navegador.
+    async fn post_local(&self, uri: &str, formulario: &str) -> Respuesta {
+        self.post(uri, &CABECERAS_LOCALES, formulario).await
+    }
+
+    async fn enviar(
+        &self,
+        router: axum::Router,
+        uri: &str,
+        cabeceras: &[(&str, &str)],
+        formulario: &str,
+    ) -> Respuesta {
+        let mut peticion = axum::http::Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header("content-type", "application/x-www-form-urlencoded");
+        for (nombre, valor) in cabeceras {
+            peticion = peticion.header(*nombre, *valor);
+        }
+        let respuesta = router
+            .oneshot(peticion.body(axum::body::Body::from(formulario.to_owned())).unwrap())
+            .await
+            .unwrap();
+        let estado = respuesta.status().as_u16();
+        let ubicacion = respuesta
+            .headers()
+            .get("location")
+            .map(|valor| valor.to_str().unwrap().to_owned());
+        let cuerpo = axum::body::to_bytes(respuesta.into_body(), usize::MAX).await.unwrap();
+        Respuesta { estado, ubicacion, cuerpo: String::from_utf8(cuerpo.to_vec()).unwrap() }
+    }
+
+    fn idea(&self, id: &str) -> (Idea, String) {
+        self.estado.biblioteca.leer_idea(PROYECTO, id).unwrap()
+    }
+
+    /// El autor del último commit de la biblioteca.
+    fn autor_del_ultimo_commit(&self) -> String {
+        let salida = std::process::Command::new("git")
+            .arg("-C")
+            .arg(self.estado.biblioteca.raiz())
+            .args(["log", "-1", "--format=%an"])
+            .output()
+            .unwrap();
+        assert!(salida.status.success());
+        String::from_utf8(salida.stdout).unwrap().trim().to_owned()
+    }
+
+    fn commits(&self) -> usize {
+        let salida = std::process::Command::new("git")
+            .arg("-C")
+            .arg(self.estado.biblioteca.raiz())
+            .args(["rev-list", "--count", "HEAD"])
+            .output()
+            .unwrap();
+        // Sin ningún commit todavía, `HEAD` no existe.
+        if !salida.status.success() {
+            return 0;
+        }
+        String::from_utf8(salida.stdout).unwrap().trim().parse().unwrap()
+    }
 }
+
+struct Respuesta {
+    estado: u16,
+    ubicacion: Option<String>,
+    cuerpo: String,
+}
+
+const CABECERAS_LOCALES: [(&str, &str); 2] =
+    [("host", "127.0.0.1:8090"), ("origin", "http://127.0.0.1:8090")];
 
 fn acta(banco: &Banco, que_hice: &str) -> Acta {
     acta_con_ideas(banco, que_hice, "")
@@ -599,4 +676,576 @@ async fn r2_la_entrada_muestra_el_aviso_de_conversacion() {
     let (estado, html) = banco.get(&format!("/e/{PROYECTO}/{id}")).await;
     assert_eq!(estado, 200);
     assert!(html.contains("Conversación") && html.contains("pudo quedar incompleta"), "{html}");
+}
+
+fn dia(dia: u32) -> DateTime<Utc> {
+    Utc.with_ymd_and_hms(2026, 12, dia, 12, 0, 0).unwrap()
+}
+
+fn idea(id: &str, titulo: &str, estado: EstadoIdea, dia_actualizada: u32) -> Idea {
+    Idea {
+        id: id.into(),
+        proyecto: PROYECTO.into(),
+        titulo: titulo.into(),
+        estado,
+        componentes: vec!["motor".into()],
+        fecha: dia(1),
+        actualizada: dia(dia_actualizada),
+        origen: Origen::Reconstruido,
+        fuentes: vec!["conv:codex:s1#m3".into(), "commit:abc1234".into()],
+        revisada: false,
+    }
+}
+
+fn guardar_idea(banco: &Banco, idea: &Idea, cuerpo: &str) {
+    banco.estado.biblioteca.guardar_idea(idea, cuerpo, "reconstructor").unwrap();
+    banco.estado.indice.indexar(&doc_de_idea(idea, cuerpo)).unwrap();
+}
+
+fn decision(id: &str, titulo: &str, estado: EstadoDecision, dia_actualizada: u32) -> Decision {
+    Decision {
+        id: id.into(),
+        proyecto: PROYECTO.into(),
+        titulo: titulo.into(),
+        estado,
+        componentes: vec!["indice".into()],
+        fecha: dia(1),
+        actualizada: dia(dia_actualizada),
+        origen: Origen::Reconstruido,
+        fuentes: vec!["conv:codex:s1#m4".into()],
+        revisada: false,
+    }
+}
+
+fn guardar_decision(banco: &Banco, decision: &Decision, cuerpo: &str) {
+    banco.estado.biblioteca.guardar_decision(decision, cuerpo, "reconstructor").unwrap();
+    banco.estado.indice.indexar(&doc_de_decision(decision, cuerpo)).unwrap();
+}
+
+fn pagina(componente: &str) -> PaginaComponente {
+    PaginaComponente {
+        proyecto: PROYECTO.into(),
+        componente: componente.into(),
+        actualizada: dia(3),
+        origen: Origen::Reconstruido,
+        fuentes: vec!["conv:codex:s1#m3".into(), "acta:A-20261205-120000-a001".into()],
+        incorporados: Vec::new(),
+    }
+}
+
+fn guardar_pagina(banco: &Banco, pagina: &PaginaComponente, cuerpo: &str) {
+    banco.estado.biblioteca.guardar_componente(pagina, cuerpo, "reconstructor").unwrap();
+    banco.estado.indice.indexar(&doc_de_componente(pagina, cuerpo)).unwrap();
+}
+
+#[tokio::test]
+async fn tablero_de_ideas_agrupa_por_estado() {
+    let banco = Banco::nuevo();
+    let mut terminada = idea("I-0000a001", "Idea terminada", EstadoIdea::Hecha, 1);
+    terminada.revisada = true;
+    for (idea, cuerpo) in [
+        (terminada, "Ya está hecha."),
+        (idea("I-0000a002", "Idea en curso", EstadoIdea::AMedias, 2), "Falta la mitad."),
+        (idea("I-0000a003", "Idea más reciente", EstadoIdea::AMedias, 3), "Falta todo."),
+        (idea("I-0000a004", "Idea descartada", EstadoIdea::Abandonada, 4), "Se dejó."),
+    ] {
+        guardar_idea(&banco, &idea, cuerpo);
+    }
+
+    let (estado, html) = banco.get("/p/atlas/ideas").await;
+
+    assert_eq!(estado, 200);
+    assert_eq!(html.matches("<h1>").count(), 1);
+    let posiciones: Vec<_> = ["estado-hecha", "estado-a-medias", "estado-abandonada", "estado-enterrada"]
+        .iter()
+        .map(|id| html.find(&format!("<section aria-labelledby=\"{id}\">")).unwrap_or_else(|| panic!("{id}")))
+        .collect();
+    assert!(posiciones.windows(2).all(|par| par[0] < par[1]), "las secciones van en orden de estado");
+    let hecha = seccion(&html, "estado-hecha");
+    assert!(hecha.contains("<h2 id=\"estado-hecha\">Hecha (1)</h2>"), "{hecha}");
+    assert!(hecha.contains("<a href=\"/p/atlas/idea/I-0000a001\">Idea terminada</a>"), "{hecha}");
+    assert!(hecha.contains("I-0000a001") && hecha.contains(">revisada</span>"), "{hecha}");
+    let a_medias = seccion(&html, "estado-a-medias");
+    assert!(a_medias.contains("<h2 id=\"estado-a-medias\">A medias (2)</h2>"), "{a_medias}");
+    assert!(a_medias.find("Idea más reciente").unwrap() < a_medias.find("Idea en curso").unwrap());
+    assert_eq!(a_medias.matches(">sin revisar</span>").count(), 2, "{a_medias}");
+    assert!(!a_medias.contains("Idea terminada") && !a_medias.contains("Idea descartada"));
+    assert!(seccion(&html, "estado-abandonada").contains("<h2 id=\"estado-abandonada\">Abandonada (1)</h2>"));
+    let enterrada = seccion(&html, "estado-enterrada");
+    assert!(enterrada.contains("<h2 id=\"estado-enterrada\">Enterrada (0)</h2>"), "{enterrada}");
+    assert!(enterrada.contains("Ninguna idea en este estado."), "{enterrada}");
+}
+
+#[tokio::test]
+async fn detalle_de_idea_ofrece_el_formulario_de_estado_y_el_boton_de_revision() {
+    let banco = Banco::nuevo();
+    guardar_idea(&banco, &idea("I-0000a002", "Idea en curso", EstadoIdea::AMedias, 2), "Falta la mitad.");
+
+    let (estado, html) = banco.get("/p/atlas/idea/I-0000a002").await;
+
+    assert_eq!(estado, 200);
+    assert!(html.contains("<h1>Idea en curso</h1>"), "{html}");
+    assert!(html.contains("Falta la mitad."));
+    assert!(html.contains("Estado actual: <span class=\"estado\">A medias</span>"), "{html}");
+    assert!(html.contains("Origen: reconstruido"));
+    assert!(html.contains("href=\"/c/codex/s1#m3\">Mensaje 3 de la conversación s1 (codex)</a>"));
+    assert!(html.contains("commit:abc1234"));
+    assert!(html.contains("href=\"/p/atlas/ideas\""));
+    // El formulario del estado: etiqueta enlazada, cuatro opciones y la actual marcada.
+    assert!(html.contains("<form method=\"post\" action=\"/p/atlas/idea/I-0000a002/estado\""), "{html}");
+    assert!(html.contains("<label for=\"estado\">Estado de la idea</label>"));
+    assert!(html.contains("<select id=\"estado\" name=\"estado\">"));
+    for opcion in [
+        "<option value=\"hecha\">Hecha</option>",
+        "<option value=\"a_medias\" selected>A medias</option>",
+        "<option value=\"abandonada\">Abandonada</option>",
+        "<option value=\"enterrada\">Enterrada</option>",
+    ] {
+        assert!(html.contains(opcion), "{opcion}");
+    }
+    assert!(html.contains("<form method=\"post\" action=\"/p/atlas/idea/I-0000a002/revisada\""));
+    assert!(html.contains(">Marcar como revisada</button>"));
+    assert!(html.contains("Revisión: <span class=\"estado\">Sin revisar</span>"), "{html}");
+    // Los encabezados bajan de uno en uno.
+    assert_eq!(html.matches("<h1>").count(), 1);
+    assert!(html.find("<h1>").unwrap() < html.find("<h2").unwrap());
+    assert!(!html.contains("<h3"));
+}
+
+#[tokio::test]
+async fn cambiar_estado_de_idea_exige_origen_local() {
+    let banco = Banco::nuevo();
+    guardar_idea(&banco, &idea("I-0000a002", "Idea en curso", EstadoIdea::AMedias, 2), "Falta la mitad.");
+    let uri = "/p/atlas/idea/I-0000a002/estado";
+    let commits = banco.commits();
+
+    // Todo lo que no sea `Origin` igual a `http://<Host>` (o un `Referer` del mismo host sin
+    // `Origin`) se rechaza sin escribir.
+    let rechazadas: [&[(&str, &str)]; 8] = [
+        &[("host", "127.0.0.1:8090")],
+        &[],
+        &[("host", "127.0.0.1:8090"), ("origin", "http://otro.example")],
+        &[("host", "127.0.0.1:8090"), ("origin", "http://127.0.0.1:9999")],
+        &[("host", "127.0.0.1:8090"), ("origin", "null")],
+        &[("host", "127.0.0.1:8090"), ("referer", "http://otro.example/http://127.0.0.1:8090/")],
+        // Un `Origin` que no coincide manda sobre un `Referer` que sí.
+        &[
+            ("host", "127.0.0.1:8090"),
+            ("origin", "http://otro.example"),
+            ("referer", "http://127.0.0.1:8090/p/atlas"),
+        ],
+        &[("host", "127.0.0.1:8090"), ("origin", "https://127.0.0.1:8090")],
+    ];
+    for cabeceras in rechazadas {
+        let respuesta = banco.post(uri, cabeceras, "estado=abandonada").await;
+        assert_eq!(respuesta.estado, 403, "{cabeceras:?}");
+        assert_eq!(banco.idea("I-0000a002").0.estado, EstadoIdea::AMedias, "{cabeceras:?}");
+        assert_eq!(banco.commits(), commits, "{cabeceras:?} no debe escribir");
+    }
+
+    let respuesta = banco.post_local(uri, "estado=abandonada").await;
+
+    assert_eq!(respuesta.estado, 303);
+    assert_eq!(respuesta.ubicacion.as_deref(), Some("/p/atlas/idea/I-0000a002"));
+    let (guardada, cuerpo) = banco.idea("I-0000a002");
+    assert_eq!(guardada.estado, EstadoIdea::Abandonada);
+    assert_eq!(cuerpo, "Falta la mitad.");
+    assert!(guardada.actualizada > dia(2), "el cambio de estado actualiza la fecha");
+    assert_eq!(banco.autor_del_ultimo_commit(), "usuario (web)");
+    // La búsqueda también ve el estado nuevo.
+    let indexada = banco.estado.indice.obtener("I-0000a002").unwrap().unwrap();
+    assert!(indexada.cuerpo.starts_with("Estado: abandonada"), "{}", indexada.cuerpo);
+    let (_, html) = banco.get("/p/atlas/idea/I-0000a002").await;
+    assert!(html.contains("Estado actual: <span class=\"estado\">Abandonada</span>"), "{html}");
+}
+
+#[tokio::test]
+async fn el_origen_se_compara_con_el_host_de_la_peticion() {
+    let banco = Banco::nuevo();
+    guardar_idea(&banco, &idea("I-0000a002", "Idea en curso", EstadoIdea::AMedias, 2), "Texto.");
+    let uri = "/p/atlas/idea/I-0000a002/estado";
+    let aceptadas: [(&[(&str, &str)], EstadoIdea, &str); 3] = [
+        // Sin `Origin`, un `Referer` del mismo host basta.
+        (
+            &[("host", "127.0.0.1:8090"), ("referer", "http://127.0.0.1:8090/p/atlas/idea/I-0000a002")],
+            EstadoIdea::Hecha,
+            "hecha",
+        ),
+        // El host no distingue mayúsculas.
+        (&[("host", "LocalHost:8090"), ("origin", "http://localhost:8090")], EstadoIdea::Enterrada, "enterrada"),
+        (&[("host", "localhost:8090"), ("origin", "http://LOCALHOST:8090")], EstadoIdea::AMedias, "a_medias"),
+    ];
+
+    for (cabeceras, esperado, valor) in aceptadas {
+        let respuesta = banco.post(uri, cabeceras, &format!("estado={valor}")).await;
+        assert_eq!(respuesta.estado, 303, "{cabeceras:?}");
+        assert_eq!(banco.idea("I-0000a002").0.estado, esperado, "{cabeceras:?}");
+    }
+}
+
+#[tokio::test]
+async fn los_post_tambien_pasan_por_la_validacion_global_de_host_y_origen() {
+    let banco = Banco::nuevo();
+    guardar_idea(&banco, &idea("I-0000a002", "Idea en curso", EstadoIdea::AMedias, 2), "Texto.");
+    let uri = "/p/atlas/idea/I-0000a002/estado";
+    let router = || alejandria::app::router(banco.estado.clone(), None, 8090);
+
+    // Un host que no es el local no pasa aunque el `Origin` coincida con él.
+    let ajeno = [("host", "otro.example"), ("origin", "http://otro.example")];
+    let respuesta = banco.enviar(router(), uri, &ajeno, "estado=hecha").await;
+    assert_eq!(respuesta.estado, 403);
+    assert_eq!(banco.idea("I-0000a002").0.estado, EstadoIdea::AMedias);
+
+    let respuesta = banco.enviar(router(), uri, &CABECERAS_LOCALES, "estado=hecha").await;
+    assert_eq!(respuesta.estado, 303);
+    assert_eq!(banco.idea("I-0000a002").0.estado, EstadoIdea::Hecha);
+}
+
+#[tokio::test]
+async fn estado_invalido_o_idea_ausente_no_escriben() {
+    let banco = Banco::nuevo();
+    guardar_idea(&banco, &idea("I-0000a002", "Idea en curso", EstadoIdea::AMedias, 2), "Texto.");
+    let commits = banco.commits();
+
+    for formulario in ["estado=volando", "estado=", "otro=hecha", ""] {
+        let respuesta = banco.post_local("/p/atlas/idea/I-0000a002/estado", formulario).await;
+        assert_eq!(respuesta.estado, 400, "{formulario}");
+        assert!(respuesta.cuerpo.contains("<h1>"), "la respuesta usa la página de error");
+    }
+    for (uri, formulario) in [
+        ("/p/atlas/idea/I-0000ffff/estado", "estado=hecha"),
+        ("/p/atlas/idea/I-0000ffff/revisada", ""),
+        ("/p/ausente/idea/I-0000a002/estado", "estado=hecha"),
+        ("/p/ausente/idea/I-0000a002/revisada", ""),
+        ("/p/atlas/idea/..%2Fatlas/estado", "estado=hecha"),
+        ("/p/..%2Fatlas/idea/I-0000a002/revisada", ""),
+        ("/p/ausente/revision/ficha", ""),
+    ] {
+        let respuesta = banco.post_local(uri, formulario).await;
+        assert_eq!(respuesta.estado, 404, "{uri}");
+    }
+
+    assert_eq!(banco.idea("I-0000a002").0.estado, EstadoIdea::AMedias);
+    assert_eq!(banco.commits(), commits, "nada de lo anterior debe escribir");
+    for uri in ["/p/atlas/idea/I-0000ffff", "/p/ausente/idea/I-0000a002", "/p/ausente/ideas", "/p/ausente/decisiones", "/p/atlas/idea/..%2Fx"] {
+        assert_eq!(banco.get(uri).await.0, 404, "{uri}");
+    }
+}
+
+#[tokio::test]
+async fn marcar_idea_como_revisada() {
+    let banco = Banco::nuevo();
+    guardar_idea(&banco, &idea("I-0000a002", "Idea en curso", EstadoIdea::AMedias, 2), "Falta la mitad.");
+    let uri = "/p/atlas/idea/I-0000a002/revisada";
+    let commits = banco.commits();
+    // El formulario manda la huella de lo que la página mostró.
+    let (_, pagina) = banco.get("/p/atlas/idea/I-0000a002").await;
+    let formulario = format!("huella={}", huella_mostrada(&pagina));
+
+    let sin_origen = banco.post(uri, &[("host", "127.0.0.1:8090")], &formulario).await;
+    assert_eq!(sin_origen.estado, 403);
+    assert!(!banco.idea("I-0000a002").0.revisada);
+    assert_eq!(banco.commits(), commits);
+
+    let respuesta = banco.post_local(uri, &formulario).await;
+
+    assert_eq!(respuesta.estado, 303);
+    assert_eq!(respuesta.ubicacion.as_deref(), Some("/p/atlas/idea/I-0000a002"));
+    let (guardada, cuerpo) = banco.idea("I-0000a002");
+    assert!(guardada.revisada);
+    assert_eq!((guardada.estado, guardada.actualizada), (EstadoIdea::AMedias, dia(2)));
+    assert_eq!(cuerpo, "Falta la mitad.");
+    assert_eq!(banco.autor_del_ultimo_commit(), "usuario (web)");
+    let (_, html) = banco.get("/p/atlas/idea/I-0000a002").await;
+    assert!(html.contains("Revisión: <span class=\"estado\">Revisada</span>"), "{html}");
+    assert!(!html.contains("Marcar como revisada"), "ya no hace falta el botón");
+    let (_, tablero) = banco.get("/p/atlas/ideas").await;
+    assert!(seccion(&tablero, "estado-a-medias").contains(">revisada</span>"));
+    // Repetirlo no escribe otra vez.
+    let commits = banco.commits();
+    assert_eq!(banco.post_local(uri, &formulario).await.estado, 303);
+    assert_eq!(banco.commits(), commits);
+}
+
+/// Una página que se quedó abierta mientras la reconstrucción reescribía la idea no puede dar por
+/// revisado lo que la persona nunca vio.
+#[tokio::test]
+async fn idea_cambiada_despues_de_mostrarse_no_se_marca_revisada() {
+    let banco = Banco::nuevo();
+    guardar_idea(&banco, &idea("I-0000a002", "Idea en curso", EstadoIdea::AMedias, 2), "Falta la mitad.");
+    let uri = "/p/atlas/idea/I-0000a002/revisada";
+    let (_, pagina) = banco.get("/p/atlas/idea/I-0000a002").await;
+    let vieja = huella_mostrada(&pagina);
+
+    // La reconstrucción reescribe el texto de la idea con la página aún abierta.
+    guardar_idea(&banco, &idea("I-0000a002", "Idea en curso", EstadoIdea::AMedias, 2), "Texto nuevo de la reconstrucción.");
+    let commits = banco.commits();
+
+    for formulario in [format!("huella={vieja}"), "huella=".into(), "otro=1".into(), String::new()] {
+        let respuesta = banco.post_local(uri, &formulario).await;
+        assert_eq!(respuesta.estado, 303, "{formulario}");
+        assert_eq!(respuesta.ubicacion.as_deref(), Some("/p/atlas/idea/I-0000a002"), "{formulario}");
+        assert!(!banco.idea("I-0000a002").0.revisada, "{formulario}");
+        assert_eq!(banco.commits(), commits, "{formulario} no debe escribir");
+    }
+    // Al volver a la página se ve el texto nuevo, sin revisar y con una huella nueva.
+    let (_, pagina) = banco.get("/p/atlas/idea/I-0000a002").await;
+    assert!(pagina.contains("Texto nuevo de la reconstrucción."));
+    assert!(pagina.contains("Revisión: <span class=\"estado\">Sin revisar</span>"), "{pagina}");
+    let actual = huella_mostrada(&pagina);
+    assert_ne!(actual, vieja);
+
+    // También cuenta un cambio solo del encabezado: otro título invalida la huella mostrada.
+    guardar_idea(&banco, &idea("I-0000a002", "Otro título", EstadoIdea::AMedias, 2), "Texto nuevo de la reconstrucción.");
+    assert_eq!(banco.post_local(uri, &format!("huella={actual}")).await.estado, 303);
+    assert!(!banco.idea("I-0000a002").0.revisada);
+
+    // Con la huella de lo que se muestra ahora, sí se marca.
+    let (_, pagina) = banco.get("/p/atlas/idea/I-0000a002").await;
+    let respuesta = banco.post_local(uri, &format!("huella={}", huella_mostrada(&pagina))).await;
+    assert_eq!(respuesta.estado, 303);
+    assert!(banco.idea("I-0000a002").0.revisada);
+    assert_eq!(banco.autor_del_ultimo_commit(), "usuario (web)");
+}
+
+/// El valor del campo oculto `huella` del formulario que muestra la página.
+fn huella_mostrada(html: &str) -> String {
+    html.split_once("<input type=\"hidden\" name=\"huella\" value=\"")
+        .unwrap_or_else(|| panic!("el formulario no manda la huella de lo que muestra:\n{html}"))
+        .1
+        .split_once('"')
+        .unwrap()
+        .0
+        .to_owned()
+}
+
+#[tokio::test]
+async fn marcar_ficha_revisada() {
+    let banco = Banco::nuevo();
+    banco.estado.biblioteca.guardar_ficha(PROYECTO, "# Ficha del piloto\n\nEstado actual.\n", "Biblioteca").unwrap();
+    let uri = "/p/atlas/revision/ficha";
+
+    let (_, html) = banco.get("/p/atlas").await;
+    assert!(html.contains("Revisión de la ficha: <span class=\"estado\">Sin revisar</span>"), "{html}");
+    assert!(html.contains("<form method=\"post\" action=\"/p/atlas/revision/ficha\">"));
+    assert!(html.contains(">Marcar la ficha como revisada</button>"));
+    // El formulario manda la huella del texto de la ficha que esta página mostró.
+    let huella = huella_mostrada(&html);
+    assert_eq!(huella, alejandria::documento::huella("# Ficha del piloto\n\nEstado actual.\n"));
+    let formulario = format!("huella={huella}");
+
+    let sin_origen = banco.post(uri, &[("host", "127.0.0.1:8090")], &formulario).await;
+    assert_eq!(sin_origen.estado, 403);
+    assert!(banco.estado.biblioteca.leer_revision(PROYECTO).unwrap().ficha_revisada_hash.is_none());
+
+    let respuesta = banco.post_local(uri, &formulario).await;
+
+    assert_eq!(respuesta.estado, 303);
+    assert_eq!(respuesta.ubicacion.as_deref(), Some("/p/atlas"));
+    assert_eq!(banco.autor_del_ultimo_commit(), "usuario (web)");
+    let ficha = banco.estado.biblioteca.leer_ficha(PROYECTO).unwrap().unwrap();
+    assert_eq!(
+        banco.estado.biblioteca.leer_revision(PROYECTO).unwrap().ficha_revisada_hash,
+        Some(alejandria::documento::huella(&ficha)),
+    );
+    let (_, html) = banco.get("/p/atlas").await;
+    assert!(html.contains("Revisión de la ficha: <span class=\"estado\">Revisada</span>"), "{html}");
+    assert!(!html.contains("Marcar la ficha como revisada"));
+
+    // Si la ficha cambia después, vuelve a quedar sin revisar.
+    banco.estado.biblioteca.guardar_ficha(PROYECTO, "# Ficha del piloto\n\nEstado nuevo.\n", "Biblioteca").unwrap();
+    let (_, html) = banco.get("/p/atlas").await;
+    assert!(html.contains("Revisión de la ficha: <span class=\"estado\">Sin revisar</span>"), "{html}");
+    assert!(html.contains(">Marcar la ficha como revisada</button>"));
+}
+
+/// Una página que se quedó abierta mientras la ficha cambiaba no puede dar por revisado un texto
+/// que la persona nunca vio.
+#[tokio::test]
+async fn ficha_cambiada_despues_de_mostrarse_no_se_marca_revisada() {
+    let banco = Banco::nuevo();
+    banco.estado.biblioteca.guardar_ficha(PROYECTO, "# Ficha del piloto\n\nEstado viejo.\n", "Biblioteca").unwrap();
+    let uri = "/p/atlas/revision/ficha";
+    let (_, html) = banco.get("/p/atlas").await;
+    let vieja = huella_mostrada(&html);
+
+    // La ficha cambia con la página aún abierta.
+    banco.estado.biblioteca.guardar_ficha(PROYECTO, "# Ficha del piloto\n\nEstado nuevo.\n", "Biblioteca").unwrap();
+    let commits = banco.commits();
+
+    for formulario in [format!("huella={vieja}"), "huella=".into(), "otro=1".into(), String::new()] {
+        let respuesta = banco.post_local(uri, &formulario).await;
+        assert_eq!(respuesta.estado, 303, "{formulario}");
+        assert_eq!(respuesta.ubicacion.as_deref(), Some("/p/atlas"), "{formulario}");
+        assert!(
+            banco.estado.biblioteca.leer_revision(PROYECTO).unwrap().ficha_revisada_hash.is_none(),
+            "{formulario}",
+        );
+        assert_eq!(banco.commits(), commits, "{formulario} no debe escribir");
+    }
+    // La página sigue mostrando la ficha sin revisar, con la huella del texto nuevo.
+    let (_, html) = banco.get("/p/atlas").await;
+    assert!(html.contains("Revisión de la ficha: <span class=\"estado\">Sin revisar</span>"), "{html}");
+    let actual = huella_mostrada(&html);
+    assert_ne!(actual, vieja);
+    assert_eq!(actual, alejandria::documento::huella("# Ficha del piloto\n\nEstado nuevo.\n"));
+
+    // Con la huella de lo que se muestra ahora, sí se marca.
+    let respuesta = banco.post_local(uri, &format!("huella={actual}")).await;
+    assert_eq!(respuesta.estado, 303);
+    assert_eq!(banco.autor_del_ultimo_commit(), "usuario (web)");
+    let (_, html) = banco.get("/p/atlas").await;
+    assert!(html.contains("Revisión de la ficha: <span class=\"estado\">Revisada</span>"), "{html}");
+}
+
+#[tokio::test]
+async fn sin_ficha_no_hay_nada_que_revisar() {
+    let banco = Banco::nuevo();
+
+    let (_, html) = banco.get("/p/atlas").await;
+    assert!(!html.contains("Revisión de la ficha"), "{html}");
+    assert!(!html.contains("/p/atlas/revision/ficha"));
+
+    let commits = banco.commits();
+    let respuesta = banco.post_local("/p/atlas/revision/ficha", "").await;
+    assert_eq!(respuesta.estado, 400);
+    assert_eq!(banco.commits(), commits);
+}
+
+#[tokio::test]
+async fn pagina_de_componente() {
+    let banco = Banco::nuevo();
+    guardar_pagina(&banco, &pagina("motor"), "El motor decide los turnos.\n[fuente: conv:codex:s1#m3]");
+
+    let (estado, html) = banco.get("/p/atlas/componente/motor").await;
+
+    assert_eq!(estado, 200);
+    assert!(html.contains("<h1>motor</h1>"), "{html}");
+    assert!(html.contains("El motor decide los turnos."));
+    assert!(html.contains("Origen: reconstruido"));
+    assert!(html.contains("Actualizada: 2026-12-03"), "{html}");
+    assert!(html.contains(">Fuentes</h2>"));
+    assert!(html.contains("href=\"/c/codex/s1#m3\">Mensaje 3 de la conversación s1 (codex)</a>"));
+    assert!(html.contains(">Acta A-20261205-120000-a001</"));
+    assert!(html.contains("href=\"/p/atlas\">Volver al proyecto</a>"));
+    assert_eq!(html.matches("<h1>").count(), 1);
+    for uri in ["/p/atlas/componente/ausente", "/p/ausente/componente/motor", "/p/atlas/componente/..", "/p/atlas/componente/a%2Fb", "/p/atlas/componente/x."] {
+        assert_eq!(banco.get(uri).await.0, 404, "{uri}");
+    }
+
+    // El nombre de un componente puede llevar espacios o acentos.
+    guardar_pagina(&banco, &pagina("interfaz web"), "La interfaz.");
+    let (estado, html) = banco.get("/p/atlas/componente/interfaz%20web").await;
+    assert_eq!(estado, 200);
+    assert!(html.contains("<h1>interfaz web</h1>"), "{html}");
+}
+
+#[tokio::test]
+async fn decisiones_separa_vigentes_y_descartadas() {
+    let banco = Banco::nuevo();
+    guardar_decision(&banco, &decision("D-0000b001", "Usar SQLite", EstadoDecision::Vigente, 2), "Una sola base local.");
+    guardar_decision(&banco, &decision("D-0000b002", "Usar un servidor", EstadoDecision::Descartada, 3), "Pedía instalar más cosas.");
+    let mut revisada = decision("D-0000b003", "Escribir en Rust", EstadoDecision::Vigente, 4);
+    revisada.revisada = true;
+    guardar_decision(&banco, &revisada, "Un solo ejecutable.");
+
+    let (estado, html) = banco.get("/p/atlas/decisiones").await;
+
+    assert_eq!(estado, 200);
+    assert_eq!(html.matches("<h1>").count(), 1);
+    let vigentes = seccion(&html, "decisiones-vigentes");
+    assert!(vigentes.contains("<h2 id=\"decisiones-vigentes\">Vigentes (2)</h2>"), "{vigentes}");
+    assert!(vigentes.contains("Usar SQLite") && vigentes.contains("Una sola base local."));
+    assert!(vigentes.contains("Escribir en Rust") && !vigentes.contains("Usar un servidor"));
+    assert!(vigentes.find("Escribir en Rust").unwrap() < vigentes.find("Usar SQLite").unwrap(), "la más reciente primero");
+    assert!(vigentes.contains("id=\"D-0000b001\"") && vigentes.contains("D-0000b003"));
+    assert!(vigentes.contains(">revisada</span>") && vigentes.contains(">sin revisar</span>"));
+    assert!(vigentes.contains("href=\"/c/codex/s1#m4\">Mensaje 4 de la conversación s1 (codex)</a>"));
+    let descartadas = seccion(&html, "decisiones-descartadas");
+    assert!(descartadas.contains("<h2 id=\"decisiones-descartadas\">Descartadas (1)</h2>"), "{descartadas}");
+    assert!(descartadas.contains("Usar un servidor") && descartadas.contains("Pedía instalar más cosas."));
+    assert!(!descartadas.contains("Usar SQLite"));
+    assert!(html.find("Vigentes (2)").unwrap() < html.find("Descartadas (1)").unwrap());
+
+    let vacio = Banco::nuevo();
+    let (_, html) = vacio.get("/p/atlas/decisiones").await;
+    assert!(seccion(&html, "decisiones-vigentes").contains("Ninguna decisión en este estado."), "{html}");
+    assert!(seccion(&html, "decisiones-descartadas").contains("Descartadas (0)"));
+}
+
+#[tokio::test]
+async fn proyecto_enlaza_ideas_decisiones_y_componentes_y_marca_lo_reconstruido() {
+    let banco = Banco::nuevo();
+    guardar_pagina(&banco, &pagina("motor"), "Texto.");
+    guardar_pagina(&banco, &pagina("indice"), "Texto.");
+    guardar_pagina(&banco, &pagina("interfaz web"), "Texto.");
+    banco
+        .estado
+        .biblioteca
+        .guardar_cambio(&cambio("C-20261205-120000-a001", "codex", "Cambio rehecho", "commit:1234"), "Detalle", "escriba")
+        .unwrap();
+    let acta = acta(&banco, "Trabajo del día");
+
+    let (estado, html) = banco.get("/p/atlas").await;
+
+    assert_eq!(estado, 200);
+    let historia = seccion(&html, "historia-titulo");
+    assert!(historia.contains("<h2 id=\"historia-titulo\">Historia reconstruida</h2>"), "{historia}");
+    assert!(historia.contains("<a href=\"/p/atlas/ideas\">Ideas</a>"));
+    assert!(historia.contains("<a href=\"/p/atlas/decisiones\">Decisiones</a>"));
+    assert!(historia.contains("<a href=\"/p/atlas/componente/indice\">indice</a>"));
+    assert!(historia.contains("<a href=\"/p/atlas/componente/motor\">motor</a>"));
+    assert!(historia.contains("<a href=\"/p/atlas/componente/interfaz%20web\">interfaz web</a>"), "{historia}");
+    assert!(historia.find("indice").unwrap() < historia.find("motor").unwrap());
+    let donde = seccion(&html, "donde-titulo");
+    assert!(
+        donde.contains("Cambio rehecho</a> <span class=\"estado\">reconstruido</span>"),
+        "la marca va junto al cambio reconstruido:\n{donde}",
+    );
+    assert_eq!(donde.matches(">reconstruido</span>").count(), 1, "el acta no lleva la marca");
+    let linea = seccion(&html, "linea-titulo");
+    assert!(linea.contains("Origen: reconstruido"));
+    assert!(linea.contains(&format!("Identificador: {}", acta.id)));
+
+    let sin_paginas = Banco::nuevo();
+    let (_, html) = sin_paginas.get("/p/atlas").await;
+    assert!(seccion(&html, "historia-titulo").contains("Sin páginas de componentes todavía."));
+}
+
+#[tokio::test]
+async fn escapa_html_en_ideas_decisiones_y_componentes() {
+    let banco = Banco::nuevo();
+    let hostil = "<script>alert(1)</script>";
+    guardar_idea(&banco, &idea("I-0000a002", hostil, EstadoIdea::AMedias, 2), hostil);
+    guardar_decision(&banco, &decision("D-0000b001", hostil, EstadoDecision::Vigente, 2), hostil);
+    guardar_pagina(&banco, &pagina("motor"), hostil);
+
+    for uri in ["/p/atlas/ideas", "/p/atlas/idea/I-0000a002", "/p/atlas/decisiones", "/p/atlas/componente/motor"] {
+        let (estado, html) = banco.get(uri).await;
+        assert_eq!(estado, 200, "{uri}");
+        assert!(html.contains("&#60;script&#62;alert(1)&#60;/script&#62;"), "{uri}");
+        assert!(!html.contains("<script"), "{uri}");
+    }
+}
+
+#[tokio::test]
+async fn la_busqueda_enlaza_ideas_decisiones_y_componentes() {
+    let banco = Banco::nuevo();
+    guardar_idea(&banco, &idea("I-0000a002", "Idea de caché", EstadoIdea::AMedias, 2), "Guardar el resultado de cada consulta.");
+    guardar_decision(&banco, &decision("D-0000b001", "Decisión de caché", EstadoDecision::Vigente, 2), "Guardar el resultado en disco.");
+    guardar_pagina(&banco, &pagina("motor"), "El motor guarda el resultado de cada turno.");
+    guardar_pagina(&banco, &pagina("núcleo"), "El núcleo muestra el resultado final.");
+
+    let (estado, html) = banco.get("/buscar?q=resultado").await;
+
+    assert_eq!(estado, 200);
+    for enlace in [
+        "href=\"/p/atlas/idea/I-0000a002\"",
+        "href=\"/p/atlas/decisiones#D-0000b001\"",
+        "href=\"/p/atlas/componente/motor\"",
+        "href=\"/p/atlas/componente/n%C3%BAcleo\"",
+    ] {
+        assert!(html.contains(enlace), "{enlace}\n{html}");
+    }
+    assert!(!html.contains("href=\"#resultado-"), "ningún resultado queda sin página");
 }

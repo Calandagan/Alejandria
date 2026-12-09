@@ -6,11 +6,12 @@ use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, Local, SecondsFormat, Utc};
 
 use crate::biblioteca::Biblioteca;
-use crate::conversaciones::mensajes_de_copia;
+use crate::conversaciones::{self, mensajes_de_copia};
 use crate::git;
 use crate::indice::{Consulta, DocIndexado, Indice, RegistroArchivo, TipoDoc, TipoTrabajo};
 use crate::modelo::{
-    Acta, Agente, Cambio, EstadoIntegracion, FuenteArchivo, Ubicacion, id_cambio_de_acta,
+    Acta, Agente, Cambio, Decision, EstadoDecision, EstadoIdea, EstadoIntegracion, FuenteArchivo,
+    Idea, Origen, PaginaComponente, Ubicacion, id_cambio_de_acta,
 };
 use crate::proyectos::{self, ProyectoConfig, UbicacionConfig, cargar_proyectos};
 use crate::secretos::{Exclusiones, Filtro};
@@ -28,6 +29,12 @@ const TOPE_PRUEBAS_EN_LINEA: usize = 120;
 const MAX_REGISTROS: usize = 8;
 const MAX_CAMBIOS_MCP: usize = 6;
 const MAX_AVISOS: usize = 5;
+/// Ideas `a_medias` que muestra `donde_quedamos`: las de `actualizada` más reciente.
+const MAX_IDEAS_A_MEDIAS: usize = 3;
+/// Largo de la lista de nombres de la línea `Componentes:`; los que no caben se resumen con «…».
+const TOPE_COMPONENTES_EN_LINEA: usize = 400;
+/// Marca de las entradas que la reconstrucción armó después, sin que nadie las registrara.
+const MARCA_RECONSTRUIDO: &str = " (reconstruido)";
 /// Respuestas breves: un agente no puede pedir cien mil resultados.
 const LIMITE_MAXIMO_BUSCAR: usize = 50;
 const TOPE_RESUMEN: usize = 800;
@@ -39,7 +46,7 @@ const MARCA_RECORTE_CONVERSACION: &str =
     r#"[recortado: usa leer("<id>#m<n>") para leer mensajes concretos]"#;
 const SIN_FICHA: &str = "(sin ficha todavía)";
 /// Prefijos de los ids que `leer` reconoce. Lo que no empiece así es la ruta de un documento.
-const PREFIJOS_DE_ID: [&str; 5] = ["A-", "C-", "FICHA:", "conv:", "doc:"];
+const PREFIJOS_DE_ID: [&str; 8] = ["A-", "C-", "FICHA:", "conv:", "doc:", "I-", "D-", "COMP:"];
 
 /// Estado compartido por las herramientas MCP.
 pub struct Estado {
@@ -125,6 +132,14 @@ pub fn donde_quedamos(estado: &Estado, nombre_proyecto: &str) -> Result<String> 
     let mut resumen = resumen_del_proyecto(estado, proyecto)?;
     resumen.cantidad_reciente = resumen.cantidad_reciente.min(MAX_CAMBIOS_MCP);
     resumen.cambios_omitidos = resumen.entradas.len() - resumen.cantidad_reciente;
+    // Solo el MCP las muestra: la web tiene su propio tablero y no paga esta lectura.
+    (resumen.ideas_a_medias, resumen.ideas_a_medias_omitidas) = ideas_a_medias(estado, &proyecto.slug)?;
+    resumen.componentes = estado
+        .biblioteca
+        .listar_componentes(&proyecto.slug)?
+        .into_iter()
+        .map(|(pagina, _)| pagina.componente)
+        .collect();
     resumen.ajustar(&proyecto.nombre, &proyecto.slug, true);
     let texto = resumen.texto(&proyecto.nombre, &proyecto.slug, true);
     Ok(limitar_caracteres(&texto, TOPE_DONDE_QUEDAMOS))
@@ -172,6 +187,9 @@ fn resumen_del_proyecto(estado: &Estado, proyecto: &ProyectoConfig) -> Result<Re
             let tipo = match trabajo.tipo {
                 TipoTrabajo::ProcesarActa => "procesar acta",
                 TipoTrabajo::Ficha => "actualizar ficha",
+                TipoTrabajo::ReconstruirLectura => "leer el lote",
+                TipoTrabajo::ReconstruirArmado => "armar",
+                TipoTrabajo::ActualizarComponente => "actualizar componente",
             };
             SenalProyecto {
                 referencia: format!("{tipo} {}", trabajo.objetivo),
@@ -208,6 +226,9 @@ fn resumen_del_proyecto(estado: &Estado, proyecto: &ProyectoConfig) -> Result<Re
         pendientes,
         ideas,
         ideas_omitidas: 0,
+        ideas_a_medias: Vec::new(),
+        ideas_a_medias_omitidas: 0,
+        componentes: Vec::new(),
         avisos,
         avisos_omitidos,
     })
@@ -237,6 +258,11 @@ pub struct ResumenProyecto {
     pub pendientes: Vec<SenalProyecto>,
     pub ideas: Vec<SenalProyecto>,
     pub ideas_omitidas: usize,
+    /// Líneas ya formateadas de las ideas `a_medias`; solo las llena `donde_quedamos`.
+    ideas_a_medias: Vec<String>,
+    ideas_a_medias_omitidas: usize,
+    /// Nombres de los componentes con página; solo los llena `donde_quedamos`.
+    componentes: Vec<String>,
     pub avisos: Vec<SenalProyecto>,
     pub avisos_omitidos: usize,
 }
@@ -267,6 +293,9 @@ impl ResumenProyecto {
 
     fn texto(&self, nombre: &str, slug: &str, mcp: bool) -> String {
         let mut salida = format!("# {nombre} ({slug})\n\n## Ficha\n{}\n", self.ficha);
+        if !self.componentes.is_empty() {
+            salida.push_str(&format!("\n{}\n", linea_componentes(slug, &self.componentes)));
+        }
         salida.push_str("\n## Últimos cambios\n");
         let formatear: fn(&EntradaProyecto) -> String = if mcp {
             salida.push_str("(detalle completo de cada uno: leer(\"<id>\"))\n");
@@ -303,6 +332,19 @@ impl ResumenProyecto {
                 self.ideas_omitidas
             ));
         }
+        if !self.ideas_a_medias.is_empty() {
+            salida.push_str("\n## Ideas a medias\n");
+            for linea in &self.ideas_a_medias {
+                salida.push_str(linea);
+                salida.push('\n');
+            }
+            if self.ideas_a_medias_omitidas > 0 {
+                salida.push_str(&format!(
+                    "(+{} ideas a medias más antiguas sin mostrar)\n",
+                    self.ideas_a_medias_omitidas
+                ));
+            }
+        }
         salida.push_str("\n## Avisos\n");
         if self.avisos_omitidos > 0 {
             salida.push_str(&format!(
@@ -330,6 +372,8 @@ impl ResumenProyecto {
                 self.cambios_omitidos += 1;
             } else if self.ideas.pop().is_some() {
                 self.ideas_omitidas += 1;
+            } else if self.ideas_a_medias.pop().is_some() {
+                self.ideas_a_medias_omitidas += 1;
             } else {
                 break;
             }
@@ -403,6 +447,55 @@ fn estado_y_reglas_primero(ficha: &str) -> String {
 
 fn linea_senal(senal: &SenalProyecto) -> String {
     format!("- {}", senal.resumen())
+}
+
+/// Las ideas `a_medias` más recientes (por `actualizada`) ya formateadas, y cuántas quedaron fuera.
+fn ideas_a_medias(estado: &Estado, slug: &str) -> Result<(Vec<String>, usize)> {
+    let mut ideas: Vec<Idea> = estado
+        .biblioteca
+        .listar_ideas(slug)?
+        .into_iter()
+        .map(|(idea, _)| idea)
+        .filter(|idea| idea.estado == EstadoIdea::AMedias)
+        .collect();
+    ideas.sort_by(|a, b| b.actualizada.cmp(&a.actualizada).then_with(|| a.id.cmp(&b.id)));
+    let omitidas = ideas.len().saturating_sub(MAX_IDEAS_A_MEDIAS);
+    ideas.truncate(MAX_IDEAS_A_MEDIAS);
+    Ok((ideas.iter().map(linea_idea_a_medias).collect(), omitidas))
+}
+
+/// `- <id> · <título>`, con la marca de reconstruida, dentro del tope de una señal.
+fn linea_idea_a_medias(idea: &Idea) -> String {
+    let marca = if idea.origen == Origen::Reconstruido { MARCA_RECONSTRUIDO } else { "" };
+    let cabecera = format!("- {} · ", idea.id);
+    let espacio = TOPE_LINEA_SENAL.saturating_sub(cabecera.chars().count() + marca.chars().count());
+    format!("{cabecera}{}{marca}", limitar_caracteres(&una_linea(&idea.titulo), espacio))
+}
+
+/// `Componentes: a, b, … (leer COMP:<slug>:<c>)`: los nombres que caben en el tope y una elipsis
+/// si faltan.
+fn linea_componentes(slug: &str, nombres: &[String]) -> String {
+    let mut lista = String::new();
+    for nombre in nombres {
+        let separador = if lista.is_empty() { "" } else { ", " };
+        let largo = lista.chars().count() + separador.len() + nombre.chars().count();
+        if largo > TOPE_COMPONENTES_EN_LINEA {
+            lista.push_str(if lista.is_empty() { "…" } else { ", …" });
+            break;
+        }
+        lista.push_str(separador);
+        lista.push_str(nombre);
+    }
+    format!("Componentes: {lista} (leer COMP:{slug}:<c>)")
+}
+
+/// El origen de una entrada, tal como se muestra en la línea de tiempo.
+pub(crate) fn origen_texto(origen: &Origen) -> &'static str {
+    match origen {
+        Origen::Acta => "acta",
+        Origen::SinActa => "sin_acta",
+        Origen::Reconstruido => "reconstruido",
+    }
 }
 
 fn agregar_lista(salida: &mut String, lineas: impl Iterator<Item = String>, vacio: &str) {
@@ -510,8 +603,9 @@ enum Nivel {
 }
 
 /// Lee un documento indexado en el nivel solicitado. `id_o_ruta` es un id (`A-…`, `C-…`,
-/// `FICHA:<slug>`, `conv:<h>:<s>` con `#m<n>` opcional, `doc:<ruta>`) o la ruta absoluta de un
-/// documento. `nivel` vacío es `resumen`, el valor por defecto.
+/// `I-…`, `D-…`, `COMP:<slug>:<componente>`, `FICHA:<slug>`, `conv:<h>:<s>` con `#m<n>`
+/// opcional, `doc:<ruta>`) o la ruta absoluta de un documento. `nivel` vacío es `resumen`, el
+/// valor por defecto.
 pub fn leer(estado: &Estado, id_o_ruta: &str, nivel: &str) -> Result<String> {
     let nivel = match nivel.trim() {
         "" | "resumen" => Nivel::Resumen,
@@ -540,14 +634,22 @@ pub fn leer(estado: &Estado, id_o_ruta: &str, nivel: &str) -> Result<String> {
         documento.cuerpo.clone()
     };
 
-    let encabezado = format!(
-        "{} · {} · {} · {} · {}\n",
+    let mut encabezado = format!(
+        "{} · {} · {} · {} · {}",
         documento.id,
         nombre_tipo(documento.tipo),
         documento.proyecto,
         documento.fecha,
         documento.ruta
     );
+    // El cuerpo de estas páginas no repite su título, y es lo primero que se quiere saber.
+    if matches!(
+        documento.tipo,
+        TipoDoc::Idea | TipoDoc::Decision | TipoDoc::Componente
+    ) {
+        encabezado.push_str(&format!(" · {}", una_linea(&documento.titulo)));
+    }
+    encabezado.push('\n');
     let contenido = match nivel {
         Nivel::Resumen => limitar_caracteres(&cuerpo, TOPE_RESUMEN),
         Nivel::Completo => cuerpo,
@@ -779,6 +881,73 @@ pub fn doc_de_cambio(cambio: &Cambio, texto: &str) -> DocIndexado {
     }
 }
 
+/// Convierte una idea ya guardada al formato reconstruible del índice.
+pub fn doc_de_idea(idea: &Idea, cuerpo: &str) -> DocIndexado {
+    let filtro = Filtro::nuevo();
+    DocIndexado {
+        id: idea.id.clone(),
+        proyecto: idea.proyecto.clone(),
+        tipo: TipoDoc::Idea,
+        titulo: filtro.filtrar(&idea.titulo).texto,
+        cuerpo: cuerpo_con_estado(&filtro, estado_idea(idea.estado), cuerpo),
+        ruta: format!("ideas/{}.md", idea.id),
+        fecha: idea.fecha.to_rfc3339(),
+        agente: None,
+    }
+}
+
+/// Convierte una decisión ya guardada al formato reconstruible del índice.
+pub fn doc_de_decision(decision: &Decision, cuerpo: &str) -> DocIndexado {
+    let filtro = Filtro::nuevo();
+    DocIndexado {
+        id: decision.id.clone(),
+        proyecto: decision.proyecto.clone(),
+        tipo: TipoDoc::Decision,
+        titulo: filtro.filtrar(&decision.titulo).texto,
+        cuerpo: cuerpo_con_estado(&filtro, estado_decision(decision.estado), cuerpo),
+        ruta: format!("decisiones/{}.md", decision.id),
+        fecha: decision.fecha.to_rfc3339(),
+        agente: None,
+    }
+}
+
+/// Convierte la página de un componente ya guardada al formato reconstruible del índice.
+/// Su id es `COMP:<slug>:<componente>`.
+pub fn doc_de_componente(pagina: &PaginaComponente, cuerpo: &str) -> DocIndexado {
+    let filtro = Filtro::nuevo();
+    DocIndexado {
+        id: format!("COMP:{}:{}", pagina.proyecto, pagina.componente),
+        proyecto: pagina.proyecto.clone(),
+        tipo: TipoDoc::Componente,
+        titulo: filtro.filtrar(&pagina.componente).texto,
+        cuerpo: filtro.filtrar(cuerpo).texto,
+        ruta: format!("componentes/{}.md", pagina.componente),
+        fecha: pagina.actualizada.to_rfc3339(),
+        agente: None,
+    }
+}
+
+/// El estado va primero para que la búsqueda y el resumen lo muestren sin abrir el documento.
+fn cuerpo_con_estado(filtro: &Filtro, estado: &str, cuerpo: &str) -> String {
+    format!("Estado: {estado}\n\n{}", filtro.filtrar(cuerpo).texto)
+}
+
+fn estado_idea(estado: EstadoIdea) -> &'static str {
+    match estado {
+        EstadoIdea::Hecha => "hecha",
+        EstadoIdea::AMedias => "a medias",
+        EstadoIdea::Abandonada => "abandonada",
+        EstadoIdea::Enterrada => "enterrada",
+    }
+}
+
+fn estado_decision(estado: EstadoDecision) -> &'static str {
+    match estado {
+        EstadoDecision::Vigente => "vigente",
+        EstadoDecision::Descartada => "descartada",
+    }
+}
+
 /// Convierte una ficha ya guardada en un documento indexable.
 pub fn doc_de_ficha(proyecto: &str, texto: &str) -> DocIndexado {
     let filtro = Filtro::nuevo();
@@ -883,7 +1052,16 @@ impl EntradaProyecto {
         } else {
             ""
         };
-        let cabecera = format!("- {}{estado} · {}", self.id, self.fecha.format("%Y-%m-%d"));
+        let reconstruido = if self.origen == origen_texto(&Origen::Reconstruido) {
+            MARCA_RECONSTRUIDO
+        } else {
+            ""
+        };
+        let cabecera = format!(
+            "- {}{estado} · {}{reconstruido}",
+            self.id,
+            self.fecha.format("%Y-%m-%d")
+        );
         let verificacion = format!(" · {}{conversacion}", self.verificacion_breve());
         (cabecera, verificacion)
     }
@@ -1029,12 +1207,7 @@ fn registro_de_cambio(cambio: &Cambio, acta: Option<&Acta>) -> EntradaProyecto {
             agente_visible(&agente, acta.map(|acta| acta.cliente_mcp.as_str()))
         },
         componentes: cambio.componentes.clone(),
-        origen: match &cambio.origen {
-            crate::modelo::Origen::Acta => "acta",
-            crate::modelo::Origen::SinActa => "sin_acta",
-            crate::modelo::Origen::Reconstruido => "reconstruido",
-        }
-        .into(),
+        origen: origen_texto(&cambio.origen).into(),
         verificacion: texto_verificacion(cambio),
         pendiente_de_procesar: false,
         ubicacion: formato_ubicacion(&cambio.ubicacion, acta.map(|acta| acta.carpeta.as_str())),
@@ -1145,12 +1318,18 @@ fn lista_ubicaciones(proyecto: &ProyectoConfig) -> String {
     }
 }
 
+/// La herramienta del acta según el nombre del cliente MCP, con la misma cadena con que su lector
+/// guarda las copias: así el escriba busca la conversación solo entre las de esa herramienta.
 fn herramienta_de_cliente(cliente: &str) -> String {
     let nombre = cliente.trim().to_lowercase();
     if nombre.starts_with("codex") {
-        "codex".into()
+        conversaciones::codex::HERRAMIENTA.into()
     } else if nombre.starts_with("claude-code") {
-        "claude_code".into()
+        conversaciones::claude_code::HERRAMIENTA.into()
+    } else if nombre.starts_with("opencode") {
+        conversaciones::opencode::HERRAMIENTA.into()
+    } else if nombre.contains("antigravity") {
+        conversaciones::antigravity::HERRAMIENTA.into()
     } else {
         "desconocido".into()
     }
@@ -1219,22 +1398,21 @@ fn documento_de_ficha(estado: &Estado, id: &str, slug: &str) -> Result<Option<Do
 
 fn no_encontrado(valor: &str) -> String {
     format!(
-        "No encontré «{valor}» en el índice. Acepta un id (A-…, C-…, FICHA:<slug>, \
-         conv:<herramienta>:<sesion> con #m<n> opcional, doc:<ruta>) o la ruta absoluta de un \
-         documento."
+        "No encontré «{valor}» en el índice. Acepta un id (A-…, C-…, I-…, D-…, \
+         COMP:<slug>:<componente>, FICHA:<slug>, conv:<herramienta>:<sesion> con #m<n> \
+         opcional, doc:<ruta>) o la ruta absoluta de un documento."
     )
 }
 
-/// El nivel `fuentes`. Para un `C-…` es la lista `fuentes` del cambio guardado, una por línea;
-/// en lo demás, los párrafos que traen una cita o la marca de deducción.
+/// El nivel `fuentes`. Para un cambio, una idea, una decisión o la página de un componente es la
+/// lista `fuentes` del documento guardado, una por línea; en lo demás, los párrafos que traen
+/// una cita o la marca de deducción.
 fn fuentes_de(estado: &Estado, documento: &DocIndexado, cuerpo: &str) -> String {
-    if documento.tipo == TipoDoc::Cambio
-        && let Ok((cambio, _)) = estado.biblioteca.leer_cambio(&documento.proyecto, &documento.id)
-    {
-        return if cambio.fuentes.is_empty() {
+    if let Some(fuentes) = fuentes_guardadas(estado, documento) {
+        return if fuentes.is_empty() {
             "(sin fuentes explícitas registradas)".into()
         } else {
-            cambio.fuentes.join("\n")
+            fuentes.join("\n")
         };
     }
     let fuentes: Vec<_> = cuerpo
@@ -1245,6 +1423,23 @@ fn fuentes_de(estado: &Estado, documento: &DocIndexado, cuerpo: &str) -> String 
         "(sin fuentes explícitas registradas)".into()
     } else {
         fuentes.join("\n\n")
+    }
+}
+
+/// Las fuentes del encabezado del documento guardado en la biblioteca; `None` si el tipo no las
+/// guarda o el documento ya no se puede leer.
+fn fuentes_guardadas(estado: &Estado, documento: &DocIndexado) -> Option<Vec<String>> {
+    let biblioteca = &estado.biblioteca;
+    let (proyecto, id) = (documento.proyecto.as_str(), documento.id.as_str());
+    match documento.tipo {
+        TipoDoc::Cambio => Some(biblioteca.leer_cambio(proyecto, id).ok()?.0.fuentes),
+        TipoDoc::Idea => Some(biblioteca.leer_idea(proyecto, id).ok()?.0.fuentes),
+        TipoDoc::Decision => Some(biblioteca.leer_decision(proyecto, id).ok()?.0.fuentes),
+        TipoDoc::Componente => {
+            let nombre = id.strip_prefix(&format!("COMP:{proyecto}:"))?;
+            Some(biblioteca.leer_componente(proyecto, nombre).ok()??.0.fuentes)
+        }
+        _ => None,
     }
 }
 
@@ -1288,6 +1483,9 @@ fn nombre_tipo(tipo: TipoDoc) -> &'static str {
         TipoDoc::Ficha => "ficha",
         TipoDoc::Conversacion => "conversación",
         TipoDoc::DocProyecto => "documento de proyecto",
+        TipoDoc::Idea => "idea",
+        TipoDoc::Decision => "decisión",
+        TipoDoc::Componente => "componente",
     }
 }
 
@@ -1365,5 +1563,31 @@ mod pruebas_detalle_breve {
         let detalle = entrada.detalle_breve();
         let etiquetas: Vec<_> = detalle.iter().map(|(nombre, _)| *nombre).collect();
         assert_eq!(etiquetas, ["Fecha", "Agente", "Verificación", "Conversación", "Ubicación", "Por qué"]);
+    }
+}
+
+#[cfg(test)]
+mod pruebas_herramienta_de_cliente {
+    use super::*;
+
+    #[test]
+    fn cada_cliente_conocido_da_la_herramienta_de_sus_copias() {
+        let casos = [
+            ("codex-cli", "codex"),
+            ("claude-code", "claude_code"),
+            ("opencode", "opencode"),
+            (" OpenCode/1.0 ", "opencode"),
+            ("antigravity", "antigravity"),
+            ("Google Antigravity", "antigravity"),
+            ("rmcp", "desconocido"),
+            ("mi-opencode", "desconocido"),
+        ];
+        for (cliente, herramienta) in casos {
+            assert_eq!(herramienta_de_cliente(cliente), herramienta, "{cliente}");
+        }
+        // Las cadenas son las mismas con que los lectores guardan las copias.
+        for herramienta in ["codex", "claude_code", "opencode", "antigravity"] {
+            assert!(conversaciones::HERRAMIENTAS.contains(&herramienta), "{herramienta}");
+        }
     }
 }

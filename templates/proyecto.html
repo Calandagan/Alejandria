@@ -4,17 +4,42 @@
   <h1>{{ titulo }}</h1>
   <p>Slug: {{ slug }}</p>
 
+  <section aria-labelledby="historia-titulo">
+    <h2 id="historia-titulo">Historia reconstruida</h2>
+    <ul>
+      <li><a href="/p/{{ slug }}/ideas">Ideas</a></li>
+      <li><a href="/p/{{ slug }}/decisiones">Decisiones</a></li>
+    </ul>
+    <h3>Componentes</h3>
+    <ul>
+      {% for (nombre, ruta) in componentes %}
+        <li><a href="/p/{{ slug }}/componente/{{ ruta }}">{{ nombre }}</a></li>
+      {% else %}
+        <li>Sin páginas de componentes todavía.</li>
+      {% endfor %}
+    </ul>
+  </section>
+
   <section aria-labelledby="donde-titulo">
     <h2 id="donde-titulo">Dónde quedamos</h2>
     <h3>Ficha</h3>
     <ul>
       {% for linea in ficha %}<li class="texto">{{ linea }}</li>{% else %}<li>Sin ficha todavía.</li>{% endfor %}
     </ul>
+    {% if !revision_ficha.is_empty() %}
+      <p>Revisión de la ficha: <span class="estado">{{ revision_ficha }}</span></p>
+      {% if !ficha_revisada %}
+        <form method="post" action="/p/{{ slug }}/revision/ficha">
+          <input type="hidden" name="huella" value="{{ huella_ficha }}">
+          <button type="submit">Marcar la ficha como revisada</button>
+        </form>
+      {% endif %}
+    {% endif %}
     <h3>Últimos cambios</h3>
     <ul>
       {% for reciente in recientes %}
         <li>
-          <a href="/e/{{ slug }}/{{ reciente.entrada.id }}">{{ reciente.entrada.titulo }}</a>
+          <a href="/e/{{ slug }}/{{ reciente.entrada.id }}">{{ reciente.entrada.titulo }}</a>{% if reciente.entrada.origen == "reconstruido" %} <span class="estado">reconstruido</span>{% endif %}
           {% for (nombre, valor) in reciente.campos %}
             <div>{{ nombre }}: {{ valor }}</div>
           {% endfor %}

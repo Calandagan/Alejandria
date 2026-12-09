@@ -287,6 +287,35 @@ async fn leer_sin_nivel_y_buscar_con_filtros_vacios() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// `buscar` acepta `idea`, `decision` y `componente` como tipo, y `leer` abre sus ids.
+#[tokio::test]
+async fn buscar_y_leer_aceptan_ideas_decisiones_y_componentes() -> anyhow::Result<()> {
+    let banco = Banco::nuevo().await?;
+    let cliente = banco.cliente("prueba").await?;
+    banco.indexar("I-0000abcd", TipoDoc::Idea, "Idea del faro", "Estado: a medias\n\nEl faro guía.");
+    banco.indexar("D-0000abcd", TipoDoc::Decision, "Decisión del faro", "Estado: vigente\n\nEl faro manda.");
+    banco.indexar("COMP:atlas:faro", TipoDoc::Componente, "faro", "El faro es un componente.");
+
+    for (tipo, id) in [
+        ("idea", "I-0000abcd"),
+        ("decision", "D-0000abcd"),
+        ("decisión", "D-0000abcd"),
+        ("componente", "COMP:atlas:faro"),
+    ] {
+        let busqueda = llamar(&cliente, "buscar", json!({"consulta": "faro", "tipo": tipo})).await;
+        assert_ne!(busqueda.is_error, Some(true), "{tipo}: {}", texto(&busqueda));
+        let lineas = texto(&busqueda);
+        assert_eq!(lineas.lines().count(), 1, "{tipo}: {lineas}");
+        assert!(lineas.starts_with(id), "{tipo}: {lineas}");
+        let lectura = llamar(&cliente, "leer", json!({"id_o_ruta": id, "nivel": "completo"})).await;
+        assert_ne!(lectura.is_error, Some(true), "{id}: {}", texto(&lectura));
+        assert!(texto(&lectura).contains("faro"), "{id}: {}", texto(&lectura));
+    }
+
+    banco.apagar(cliente).await;
+    Ok(())
+}
+
 /// Un `POST /mcp` escrito a mano. Devuelve la línea de estado: el cuerpo no importa y una
 /// respuesta de streaming no termina, así que no se espera al final.
 async fn estado_http(

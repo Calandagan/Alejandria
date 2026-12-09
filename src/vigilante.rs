@@ -3,9 +3,9 @@ use std::fs::{self, Metadata};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use regex::RegexSet;
@@ -13,16 +13,17 @@ use tokio::time::MissedTickBehavior;
 
 use crate::biblioteca::Biblioteca;
 use crate::config::Config;
-use crate::conversaciones::{Lector, guardar_copia};
+use crate::conversaciones::{Lector, firma_de_archivo, guardar_copia};
 use crate::git;
 use crate::indice::{DocIndexado, Indice, TipoDoc};
 use crate::proyectos::{
     ProyectoConfig, UbicacionConfig, cargar_proyectos, con_barras, esta_dentro_de, normalizar,
     relativa, ubicacion_de,
 };
+use crate::reconstruccion::zip;
 use crate::secretos::{Exclusiones, Filtro};
 
-const TAMANO_MAXIMO_DOCUMENTO: u64 = 2 * 1024 * 1024;
+const TAMANO_MAXIMO_DOCUMENTO: i64 = 2 * 1024 * 1024;
 pub(crate) const LECTOR_DOCUMENTOS: &str = "documentos";
 
 pub struct Vigilante {
@@ -46,6 +47,17 @@ impl Vigilante {
     /// salta: no debe impedir que se procesen los que le siguen ni el otro lector. Solo los
     /// errores que impiden trabajar (el índice, los patrones de prueba) devuelven `Err`.
     pub fn pasada_conversaciones(&self) -> Result<usize> {
+        self.pasada(false)
+    }
+
+    /// Como `pasada_conversaciones`, pero con los candidatos históricos de cada lector: todas
+    /// las conversaciones de las ubicaciones, no solo las recientes. Lo usa `alejandria importar`.
+    /// Un archivo que no cambió desde la última lectura no se copia otra vez.
+    pub fn pasada_historica(&self) -> Result<usize> {
+        self.pasada(true)
+    }
+
+    fn pasada(&self, historica: bool) -> Result<usize> {
         let proyectos = cargar_proyectos(self.biblioteca.raiz())?;
         let ubicaciones: Vec<String> = proyectos
             .iter()
@@ -62,7 +74,12 @@ impl Vigilante {
         let mut copiadas = 0;
 
         for lector in &self.lectores {
-            let candidatos = match lector.candidatos(&ubicaciones) {
+            let candidatos = if historica {
+                lector.candidatos_historicos(&ubicaciones)
+            } else {
+                lector.candidatos(&ubicaciones)
+            };
+            let candidatos = match candidatos {
                 Ok(candidatos) => candidatos,
                 Err(error) => {
                     tracing::warn!(
@@ -92,18 +109,11 @@ impl Vigilante {
         pruebas: &RegexSet,
         archivo: &Path,
     ) -> Result<bool> {
-        let metadata = match metadatos_archivo(archivo) {
-            Ok(Some(metadata)) => metadata,
+        let (mtime, tamano) = match lector.firma(archivo) {
+            Ok(Some(firma)) => firma,
             Ok(None) => return Ok(false),
             Err(error) => {
                 tracing::warn!(ruta = %archivo.display(), "No se pudo consultar la conversación: {error:#}");
-                return Ok(false);
-            }
-        };
-        let (mtime, tamano) = match firma(&metadata) {
-            Ok(firma) => firma,
-            Err(error) => {
-                tracing::warn!(ruta = %archivo.display(), "No se pudo leer la fecha de la conversación: {error:#}");
                 return Ok(false);
             }
         };
@@ -150,20 +160,28 @@ impl Vigilante {
         Ok(true)
     }
 
-    /// Indexa los documentos de los proyectos: los `*.md` y `README.txt` de sus ubicaciones y
-    /// los `documentos_extra`. Como en las conversaciones, un error en un archivo, una carpeta
-    /// o un proyecto se anota y se salta; solo los del índice devuelven `Err`.
+    /// Indexa los documentos de los proyectos: los `*.md` y `README.txt` de sus ubicaciones,
+    /// los `.md` y `.txt` de los zips de `reconstruccion.zips` y los `documentos_extra`. Como
+    /// en las conversaciones, un error en un archivo, una carpeta o un proyecto se anota y se
+    /// salta; solo los del índice devuelven `Err`.
     pub fn pasada_documentos(&self) -> Result<usize> {
         let proyectos = cargar_proyectos(self.biblioteca.raiz())?;
         let mut indexados = 0;
 
         for proyecto in &proyectos {
-            let exclusiones_proyecto = match compilar_exclusiones(&proyecto.exclusiones) {
+            let exclusiones_proyecto = match compilar_globs(&proyecto.exclusiones) {
                 Ok(exclusiones) => exclusiones,
                 Err(error) => {
                     // Sin sus exclusiones no se puede indexar con seguridad: se salta el proyecto.
                     tracing::warn!(proyecto = %proyecto.slug, "Se omitió el proyecto por sus exclusiones: {error:#}");
                     continue;
+                }
+            };
+            let zips = match compilar_globs(&proyecto.reconstruccion.zips) {
+                Ok(zips) => zips,
+                Err(error) => {
+                    tracing::warn!(proyecto = %proyecto.slug, "Se omitieron los zips del proyecto por sus patrones: {error:#}");
+                    GlobSet::empty()
                 }
             };
             // Un archivo puede salir de una ubicación y de un extra: solo se indexa una vez.
@@ -177,6 +195,15 @@ impl Vigilante {
                             &exclusiones_proyecto,
                             &archivo,
                         )? as usize;
+                    }
+                }
+                if zips.is_empty() {
+                    continue;
+                }
+                for archivo in self.zips_de(&proyectos, proyecto, ubicacion, &exclusiones_proyecto, &zips) {
+                    if vistos.insert(id_documento(&archivo)) {
+                        indexados +=
+                            self.indexar_zip(proyecto, ubicacion, &exclusiones_proyecto, &archivo)?;
                     }
                 }
             }
@@ -202,9 +229,7 @@ impl Vigilante {
     ) -> Vec<PathBuf> {
         let raiz = PathBuf::from(&ubicacion.ruta);
         let mut excluida = |ruta: &Path, directorio: bool| {
-            let es_de_otra = !ubicacion_de(proyectos, &ruta.to_string_lossy())
-                .is_some_and(|(dueno, propia)| std::ptr::eq(dueno, proyecto) && std::ptr::eq(propia, ubicacion));
-            es_de_otra || self.excluida(exclusiones_proyecto, Some(ubicacion), ruta, directorio)
+            self.fuera_de(proyectos, proyecto, ubicacion, exclusiones_proyecto, ruta, directorio)
         };
         if ubicacion.tipo == "git" {
             match git::archivos(&raiz) {
@@ -217,7 +242,49 @@ impl Vigilante {
                 }
             }
         }
-        recorrer_documentos(&raiz, &mut excluida)
+        recorrer(&raiz, &mut excluida, es_documento)
+    }
+
+    /// Los zips de una ubicación que cumplen `zips` (relativos a ella). Se buscan en la
+    /// carpeta, no con git: un zip de traspaso suele estar en `.gitignore` y el usuario lo
+    /// pidió de forma explícita. Solo se recorre desde la carpeta fija de cada patrón.
+    fn zips_de(
+        &self,
+        proyectos: &[ProyectoConfig],
+        proyecto: &ProyectoConfig,
+        ubicacion: &UbicacionConfig,
+        exclusiones_proyecto: &GlobSet,
+        zips: &GlobSet,
+    ) -> Vec<PathBuf> {
+        let raiz = PathBuf::from(&ubicacion.ruta);
+        let mut excluida = |ruta: &Path, directorio: bool| {
+            self.fuera_de(proyectos, proyecto, ubicacion, exclusiones_proyecto, ruta, directorio)
+        };
+        let es_zip =
+            |ruta: &Path| zips.is_match(normalizar(&relativa(ubicacion, &ruta.to_string_lossy())));
+        let mut encontrados = Vec::new();
+        for patron in &proyecto.reconstruccion.zips {
+            encontrados.extend(recorrer(&raiz.join(carpeta_fija(patron)), &mut excluida, es_zip));
+        }
+        encontrados.sort();
+        encontrados.dedup();
+        encontrados
+    }
+
+    /// `true` si `ruta` no se recorre desde `ubicacion`: es de otra ubicación (una más
+    /// específica, de este u otro proyecto) o la excluyen las exclusiones.
+    fn fuera_de(
+        &self,
+        proyectos: &[ProyectoConfig],
+        proyecto: &ProyectoConfig,
+        ubicacion: &UbicacionConfig,
+        exclusiones_proyecto: &GlobSet,
+        ruta: &Path,
+        directorio: bool,
+    ) -> bool {
+        let es_de_otra = !ubicacion_de(proyectos, &ruta.to_string_lossy())
+            .is_some_and(|(dueno, propia)| std::ptr::eq(dueno, proyecto) && std::ptr::eq(propia, ubicacion));
+        es_de_otra || self.excluida(exclusiones_proyecto, Some(ubicacion), ruta, directorio)
     }
 
     /// Indexa los `documentos_extra` del proyecto. Un extra absoluto se indexa aunque caiga
@@ -283,18 +350,11 @@ impl Vigilante {
         if self.excluida(exclusiones_proyecto, ubicacion, archivo, false) {
             return Ok(false);
         }
-        let metadata = match metadatos_archivo(archivo) {
-            Ok(Some(metadata)) => metadata,
+        let (mtime, tamano) = match firma_de_archivo(archivo) {
+            Ok(Some(firma)) => firma,
             Ok(None) => return Ok(false),
             Err(error) => {
                 tracing::warn!(ruta = %archivo.display(), "No se pudo consultar el documento: {error:#}");
-                return Ok(false);
-            }
-        };
-        let (mtime, tamano) = match firma(&metadata) {
-            Ok(firma) => firma,
-            Err(error) => {
-                tracing::warn!(ruta = %archivo.display(), "No se pudo leer la fecha del documento: {error:#}");
                 return Ok(false);
             }
         };
@@ -303,8 +363,8 @@ impl Vigilante {
         if self.indice.lectura(LECTOR_DOCUMENTOS, &id)? == Some((mtime, tamano)) {
             return Ok(false);
         }
-        if metadata.len() > TAMANO_MAXIMO_DOCUMENTO {
-            tracing::warn!(ruta = %archivo.display(), tamano = metadata.len(), "Se omitió un documento de más de 2 MB");
+        if tamano > TAMANO_MAXIMO_DOCUMENTO {
+            tracing::warn!(ruta = %archivo.display(), tamano, "Se omitió un documento de más de 2 MB");
             self.indice.guardar_lectura(LECTOR_DOCUMENTOS, &id, mtime, tamano)?;
             return Ok(false);
         }
@@ -327,10 +387,7 @@ impl Vigilante {
             .file_name()
             .map(|nombre| nombre.to_string_lossy().into_owned())
             .unwrap_or_else(|| ruta.clone());
-        let fecha: DateTime<Utc> = metadata
-            .modified()
-            .map(DateTime::<Utc>::from)
-            .unwrap_or_else(|_| Utc::now());
+        let fecha = DateTime::<Utc>::from_timestamp_nanos(mtime);
         let documento = DocIndexado {
             id: id.clone(),
             proyecto: proyecto.slug.clone(),
@@ -344,6 +401,90 @@ impl Vigilante {
         self.indice.indexar(&documento)?;
         self.indice.guardar_lectura(LECTOR_DOCUMENTOS, &id, mtime, tamano)?;
         Ok(true)
+    }
+
+    /// Indexa los `.md` y `.txt` de un zip como documentos del proyecto, con id
+    /// `doc:<zip>!<miembro>`. Nada se extrae a disco. Devuelve cuántos miembros indexó; los
+    /// errores del zip o de un miembro se anotan y se saltan, solo los del índice se propagan.
+    ///
+    /// Las exclusiones de un miembro se prueban sobre `<carpeta del zip>/<miembro>` y sobre
+    /// cada carpeta del zip que lo contiene, con la misma poda que en disco: `**/private`
+    /// excluye `private/notas.md` aunque el patrón solo nombre la carpeta. La firma del zip
+    /// evita releerlo mientras no cambie.
+    fn indexar_zip(
+        &self,
+        proyecto: &ProyectoConfig,
+        ubicacion: &UbicacionConfig,
+        exclusiones_proyecto: &GlobSet,
+        archivo: &Path,
+    ) -> Result<usize> {
+        if self.excluida(exclusiones_proyecto, Some(ubicacion), archivo, false) {
+            return Ok(0);
+        }
+        let (mtime, tamano) = match firma_de_archivo(archivo) {
+            Ok(Some(firma)) => firma,
+            Ok(None) => return Ok(0),
+            Err(error) => {
+                tracing::warn!(ruta = %archivo.display(), "No se pudo consultar el zip: {error:#}");
+                return Ok(0);
+            }
+        };
+        let id_zip = id_documento(archivo);
+        if self.indice.lectura(LECTOR_DOCUMENTOS, &id_zip)? == Some((mtime, tamano)) {
+            return Ok(0);
+        }
+        let miembros = match zip::listar_miembros(archivo) {
+            Ok(miembros) => miembros,
+            Err(error) => {
+                tracing::warn!(ruta = %archivo.display(), "No se pudo listar el zip: {error:#}");
+                return Ok(0);
+            }
+        };
+        let carpeta = archivo.parent().unwrap_or(archivo);
+        let ruta_zip = relativa(ubicacion, &con_barras(&archivo.to_string_lossy()));
+        let fecha = DateTime::<Utc>::from_timestamp_nanos(mtime).to_rfc3339();
+        let mut excluida =
+            |ruta: &Path, directorio: bool| self.excluida(exclusiones_proyecto, Some(ubicacion), ruta, directorio);
+        let mut carpetas = HashMap::new();
+        let mut indexados = 0;
+        for miembro in miembros {
+            if !miembro_admitido(&miembro) {
+                continue;
+            }
+            let ruta = carpeta.join(&miembro);
+            if ruta
+                .parent()
+                .is_some_and(|padre| carpeta_excluida(padre, carpeta, &mut carpetas, &mut excluida))
+                || excluida(&ruta, false)
+            {
+                continue;
+            }
+            let texto = match zip::leer_miembro(archivo, &miembro, TAMANO_MAXIMO_DOCUMENTO as u64) {
+                Ok(Some(texto)) => texto,
+                Ok(None) => {
+                    tracing::warn!(ruta = %archivo.display(), miembro, "Se omitió un miembro de zip de más de 2 MB");
+                    continue;
+                }
+                Err(error) => {
+                    tracing::warn!(ruta = %archivo.display(), miembro, "No se pudo leer un miembro del zip: {error:#}");
+                    continue;
+                }
+            };
+            let titulo = miembro.rsplit('/').next().unwrap_or(&miembro).to_owned();
+            self.indice.indexar(&DocIndexado {
+                id: format!("{id_zip}!{miembro}"),
+                proyecto: proyecto.slug.clone(),
+                tipo: TipoDoc::DocProyecto,
+                titulo,
+                cuerpo: self.filtro.filtrar(&texto).texto,
+                ruta: format!("{ruta_zip}!{miembro}"),
+                fecha: fecha.clone(),
+                agente: None,
+            })?;
+            indexados += 1;
+        }
+        self.indice.guardar_lectura(LECTOR_DOCUMENTOS, &id_zip, mtime, tamano)?;
+        Ok(indexados)
     }
 
     /// Exclusiones globales, las del proyecto y la carpeta de datos de Alejandría.
@@ -410,30 +551,9 @@ fn id_documento(archivo: &Path) -> String {
     format!("doc:{}", normalizar(&archivo.to_string_lossy()))
 }
 
-fn metadatos_archivo(ruta: &Path) -> Result<Option<Metadata>> {
-    let metadata = match fs::symlink_metadata(ruta) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error).with_context(|| format!("consultar {}", ruta.display())),
-    };
-    if metadata.file_type().is_symlink() || !metadata.is_file() {
-        return Ok(None);
-    }
-    Ok(Some(metadata))
-}
-
-fn firma(metadata: &Metadata) -> Result<(i64, i64)> {
-    let mtime: SystemTime = metadata.modified().context("leer fecha de modificación")?;
-    let nanos = mtime
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos()
-        .min(i64::MAX as u128) as i64;
-    let tamano = i64::try_from(metadata.len()).map_err(|_| anyhow!("tamaño de archivo fuera de rango"))?;
-    Ok((nanos, tamano))
-}
-
-fn compilar_exclusiones(patrones: &[String]) -> Result<GlobSet> {
+/// Compila los globs de un proyecto (exclusiones, zips, patrones de la reconstrucción) para
+/// probarlos sobre rutas pasadas por `normalizar`.
+pub(crate) fn compilar_globs(patrones: &[String]) -> Result<GlobSet> {
     let mut compilador = GlobSetBuilder::new();
     for patron in patrones {
         compilador.add(
@@ -441,10 +561,33 @@ fn compilar_exclusiones(patrones: &[String]) -> Result<GlobSet> {
                 .literal_separator(true)
                 .case_insensitive(true)
                 .build()
-                .with_context(|| format!("patrón de exclusión inválido: {patron}"))?,
+                .with_context(|| format!("patrón inválido: {patron}"))?,
         );
     }
-    compilador.build().context("compilar exclusiones del proyecto")
+    compilador.build().context("compilar los patrones del proyecto")
+}
+
+/// La carpeta fija con que empieza un patrón relativo: `handoffs` en `handoffs/**/*.zip`,
+/// vacía en `**/*.zip`. Basta con recorrer desde ahí para encontrar lo que cumple el patrón.
+fn carpeta_fija(patron: &str) -> PathBuf {
+    let partes: Vec<&str> = patron.split(['/', '\\']).filter(|parte| !parte.is_empty()).collect();
+    partes[..partes.len().saturating_sub(1)]
+        .iter()
+        .copied()
+        .take_while(|parte| *parte != ".." && !parte.contains(['*', '?', '[', ']', '{', '}']))
+        .collect()
+}
+
+/// Un miembro de zip entra si es `.md` o `.txt` (sin importar mayúsculas) y su nombre es una
+/// ruta relativa simple: sin `..`, no absoluta y sin `*`, `?`, `[`, `]` (que `tar.exe` toma
+/// como comodines al pedir el miembro) ni `\`.
+fn miembro_admitido(miembro: &str) -> bool {
+    let de_texto = Path::new(miembro)
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("md") || extension.eq_ignore_ascii_case("txt"));
+    let absoluta = miembro.starts_with('/') || miembro.as_bytes().get(1) == Some(&b':');
+    de_texto && !absoluta && !miembro.contains("..") && !miembro.contains(['*', '?', '[', ']', '\\'])
 }
 
 /// Aplica las exclusiones globales y las del proyecto. Las del proyecto se prueban sobre la
@@ -520,10 +663,14 @@ fn carpeta_excluida<F: FnMut(&Path, bool) -> bool>(
     resultado
 }
 
-/// Recorre `raiz` y devuelve los documentos. Las carpetas excluidas se saltan sin entrar en
-/// ellas, los enlaces simbólicos no se siguen y un error en una carpeta o entrada se anota y
-/// se sigue con el resto.
-fn recorrer_documentos(raiz: &Path, mut excluida: impl FnMut(&Path, bool) -> bool) -> Vec<PathBuf> {
+/// Recorre `raiz` y devuelve los archivos que `admitido` acepta (los documentos o los zips).
+/// Las carpetas excluidas se saltan sin entrar en ellas, los enlaces simbólicos no se siguen
+/// y un error en una carpeta o entrada se anota y se sigue con el resto.
+fn recorrer(
+    raiz: &Path,
+    mut excluida: impl FnMut(&Path, bool) -> bool,
+    admitido: impl Fn(&Path) -> bool,
+) -> Vec<PathBuf> {
     let mut documentos = Vec::new();
     match metadatos_directorio(raiz) {
         Ok(Some(_)) => {}
@@ -569,7 +716,7 @@ fn recorrer_documentos(raiz: &Path, mut excluida: impl FnMut(&Path, bool) -> boo
                 if !excluida(&ruta, true) {
                     pendientes.push(ruta);
                 }
-            } else if tipo.is_file() && es_documento(&ruta) && !excluida(&ruta, false) {
+            } else if tipo.is_file() && admitido(&ruta) && !excluida(&ruta, false) {
                 documentos.push(ruta);
             }
         }
@@ -609,5 +756,42 @@ fn registrar_resultado(
         Ok(Ok(cantidad)) => tracing::debug!(pasada, cantidad, "Terminó la pasada del vigilante"),
         Ok(Err(error)) => tracing::error!(pasada, "Falló la pasada del vigilante; se reintentará: {error:#}"),
         Err(error) => tracing::error!(pasada, "Falló la tarea de la pasada; se reintentará: {error:#}"),
+    }
+}
+
+#[cfg(test)]
+mod pruebas_zip {
+    use super::*;
+
+    #[test]
+    fn miembro_admitido_solo_md_y_txt_con_ruta_simple() {
+        for admitido in ["notas.md", "sub/LEEME.TXT", "Plan.Md", "decisión.md"] {
+            assert!(miembro_admitido(admitido), "{admitido}");
+        }
+        for rechazado in [
+            "datos.bin",
+            ".env",
+            "sub/",
+            "../fuera.md",
+            "sub/../fuera.md",
+            "/absoluta.md",
+            "C:/absoluta.md",
+            "comodin*.md",
+            "pregunta?.md",
+            "corchete[1].md",
+            r"sub\barra.md",
+        ] {
+            assert!(!miembro_admitido(rechazado), "{rechazado}");
+        }
+    }
+
+    #[test]
+    fn carpeta_fija_es_lo_que_precede_al_primer_comodin() {
+        assert_eq!(carpeta_fija("handoffs/**/*.zip"), PathBuf::from("handoffs"));
+        assert_eq!(carpeta_fija("docs/traspasos/*.zip"), PathBuf::from("docs/traspasos"));
+        assert_eq!(carpeta_fija("handoffs/demo.zip"), PathBuf::from("handoffs"));
+        assert_eq!(carpeta_fija("**/*.zip"), PathBuf::new());
+        assert_eq!(carpeta_fija("demo.zip"), PathBuf::new());
+        assert_eq!(carpeta_fija("../otros/*.zip"), PathBuf::new());
     }
 }

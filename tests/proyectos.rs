@@ -6,7 +6,8 @@ use alejandria::config::Config;
 use alejandria::git::{self, EstadoGit};
 use alejandria::proyectos::{
     EstadoIntegracion, ProyectoConfig, UbicacionConfig, cargar_proyectos,
-    estado_integracion, estado_integracion_comprobada, normalizar, relativa, ubicacion_de,
+    estado_integracion, estado_integracion_comprobada, normalizar, relativa, ruta_dentro_de,
+    ubicacion_de,
 };
 use alejandria::secretos::Exclusiones;
 
@@ -27,6 +28,7 @@ fn proyecto(ubicaciones: Vec<UbicacionConfig>) -> ProyectoConfig {
         documentos_ficha: Vec::new(),
         exclusiones: Vec::new(),
         componentes: Vec::new(),
+        reconstruccion: Default::default(),
     }
 }
 
@@ -90,6 +92,17 @@ fn relativa_conserva_mayusculas() {
     assert_eq!(relativa(&u, r"F:\Atlas2\A.md"), "F:/Atlas2/A.md");
     // Los ids siguen en minúsculas.
     assert_eq!(normalizar(r"F:\Atlas\src\A.rs"), "f:/atlas/src/a.rs");
+}
+
+#[test]
+fn ruta_dentro_de_compara_por_componentes() {
+    assert!(ruta_dentro_de("D:/Trabajo/demo", "D:/Trabajo/demo"));
+    assert!(ruta_dentro_de(r"d:\TRABAJO\Demo\src\Lib.rs", "D:/Trabajo/demo/"));
+    // `demo2` no está dentro de `demo`, aunque el texto empiece igual.
+    assert!(!ruta_dentro_de("D:/Trabajo/demo2/src", "D:/Trabajo/demo"));
+    assert!(!ruta_dentro_de("C:/otro", "D:/Trabajo/demo"));
+    // Una ubicación vacía no se adueña de todas las rutas.
+    assert!(!ruta_dentro_de("D:/Trabajo/demo", ""));
 }
 
 #[test]

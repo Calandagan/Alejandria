@@ -23,6 +23,25 @@ pub struct ProyectoConfig {
     pub exclusiones: Vec<String>,
     #[serde(default)]
     pub componentes: Vec<String>,
+    #[serde(default)]
+    pub reconstruccion: ConfigReconstruccion,
+}
+
+/// Tabla `[reconstruccion]` de `proyecto.toml`. Los patrones son globs relativos a cada
+/// ubicación; `excluir_sesiones` lista ids de sesión.
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct ConfigReconstruccion {
+    /// Documentos de investigación: entran con un recorte más corto.
+    #[serde(default)]
+    pub investigacion: Vec<String>,
+    /// Documentos que no entran en la reconstrucción.
+    #[serde(default)]
+    pub excluir: Vec<String>,
+    #[serde(default)]
+    pub excluir_sesiones: Vec<String>,
+    /// Zips cuyos `.md` y `.txt` indexa el vigilante.
+    #[serde(default)]
+    pub zips: Vec<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -113,6 +132,12 @@ pub fn ubicacion_de<'a>(
         .filter(|(_, ubicacion)| es_prefijo(&componentes(&ubicacion.ruta), &ruta))
         // Gana la ubicación más profunda: tiene más componentes en común con la ruta.
         .max_by_key(|(_, ubicacion)| componentes(&ubicacion.ruta).len())
+}
+
+/// `true` si `ruta` es la `ubicacion` o está dentro de ella. Compara por componentes, igual que
+/// `ubicacion_de`: sin distinguir mayúsculas ni barras, y `demo2` no está dentro de `demo`.
+pub fn ruta_dentro_de(ruta: &str, ubicacion: &str) -> bool {
+    esta_dentro_de(ubicacion, ruta)
 }
 
 /// Ruta de `ruta` respecto a la ubicación, con `/` y con sus mayúsculas originales. Si `ruta`

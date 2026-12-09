@@ -9,9 +9,9 @@ use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 
 /// Máximo de caracteres de una ficha.
-pub(super) const LIMITE_FICHA: usize = 4_000;
+pub(crate) const LIMITE_FICHA: usize = 4_000;
 const SECCIONES_FICHA: [&str; 3] = ["Qué es", "Componentes", "Estado y reglas clave"];
-const APERTURA_CITA: &str = "[fuente:";
+pub(crate) const APERTURA_CITA: &str = "[fuente:";
 const LARGO_FRAGMENTO: usize = 60;
 
 #[derive(Deserialize)]
@@ -139,7 +139,7 @@ pub(super) fn validar_redaccion_cambio(
 /// Valida la respuesta del modelo para una ficha y devuelve el texto listo para guardar: sin el
 /// bloque de código que los modelos suelen poner alrededor del Markdown, con las tres secciones,
 /// con un máximo de `LIMITE_FICHA` caracteres y con todas sus citas válidas.
-pub(super) fn validar_ficha(respuesta: &str, referencias: &HashSet<String>) -> Result<String> {
+pub(crate) fn validar_ficha(respuesta: &str, referencias: &HashSet<String>) -> Result<String> {
     // Sin desenvolver, una ficha entera dentro de una cerca pasaría por «bloque de código» y
     // saltaría la regla del notario.
     let texto = quitar_envoltorio_codigo(respuesta).trim().to_owned();
@@ -156,7 +156,7 @@ pub(super) fn validar_ficha(respuesta: &str, referencias: &HashSet<String>) -> R
 }
 
 /// Quita un solo envoltorio exterior de cerca, sin eliminar cercas que sean parte del contenido.
-fn quitar_envoltorio_codigo(texto: &str) -> &str {
+pub(crate) fn quitar_envoltorio_codigo(texto: &str) -> &str {
     let texto = texto.trim();
     let lineas: Vec<_> = texto.lines().collect();
     let Some(primera) = lineas.first().copied() else {
@@ -186,11 +186,23 @@ fn quitar_envoltorio_codigo(texto: &str) -> &str {
 }
 
 /// Referencias citadas en `texto`, ya separadas (`[fuente: a, b]` da `a` y `b`).
-pub(super) fn citas_en(texto: &str, refs_validas: &HashSet<String>) -> BTreeSet<String> {
+pub(crate) fn citas_en(texto: &str, refs_validas: &HashSet<String>) -> BTreeSet<String> {
     escanear(texto)
         .citas
         .into_iter()
         .flat_map(|interior| separar_referencias(interior, refs_validas))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Como `citas_en`, pero en el orden en que aparecen en `texto` y sin repetir.
+pub(crate) fn citas_en_orden(texto: &str, refs_validas: &HashSet<String>) -> Vec<String> {
+    let mut vistas = HashSet::new();
+    escanear(texto)
+        .citas
+        .into_iter()
+        .flat_map(|interior| separar_referencias(interior, refs_validas))
+        .filter(|referencia| vistas.insert(*referencia))
         .map(str::to_owned)
         .collect()
 }

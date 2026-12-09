@@ -2,6 +2,23 @@ use std::path::Path;
 use std::process::{Command, Output};
 
 use anyhow::{Context, Result, bail};
+use chrono::{DateTime, Utc};
+
+/// Archivos que se guardan por commit en `log`: un commit que toca miles de archivos (un
+/// vendorizado, un formateo) no debe llenar el material de la reconstrucción.
+pub const TOPE_ARCHIVOS_POR_COMMIT: usize = 200;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommitLog {
+    pub hash: String,
+    /// Fecha de autor.
+    pub fecha: DateTime<Utc>,
+    pub autor: String,
+    pub mensaje: String,
+    /// Las ramas y etiquetas que apuntan al commit (`%D`), como `HEAD -> main, codex/demo`.
+    pub decoraciones: String,
+    pub archivos: Vec<String>,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EstadoGit {
@@ -80,6 +97,79 @@ pub fn archivos(carpeta: &Path) -> Result<Vec<String>> {
     archivos.sort();
     archivos.dedup();
     Ok(archivos)
+}
+
+/// Historial de todas las ramas (`--all`), del más antiguo al más nuevo, con los archivos que
+/// toca cada commit (hasta `TOPE_ARCHIVOS_POR_COMMIT`). Los merges no listan archivos.
+pub fn log(carpeta: &Path) -> Result<Vec<CommitLog>> {
+    // Cada commit empieza con 0x1E y sus campos van separados por 0x1F; el mensaje (`%B`) va
+    // último, así que los separadores que pudiera contener no desordenan los demás campos.
+    let salida = ejecutar(comando(carpeta).args([
+        "log",
+        "--all",
+        "--reverse",
+        "--no-color",
+        "--no-show-signature",
+        "--name-only",
+        "--format=%x1e%H%x1f%aI%x1f%an%x1f%D%x1f%B%x1f",
+    ]))?;
+    let texto = String::from_utf8_lossy(&salida);
+    let mut commits = Vec::new();
+    for registro in texto.split('\u{1e}').filter(|registro| !registro.is_empty()) {
+        let mut campos = registro.splitn(5, '\u{1f}');
+        let (Some(hash), Some(fecha), Some(autor), Some(decoraciones), Some(resto)) =
+            (campos.next(), campos.next(), campos.next(), campos.next(), campos.next())
+        else {
+            bail!("git log devolvió un registro incompleto");
+        };
+        let (mensaje, archivos) = resto
+            .rsplit_once('\u{1f}')
+            .context("git log devolvió un registro sin lista de archivos")?;
+        let fecha = DateTime::parse_from_rfc3339(fecha)
+            .with_context(|| format!("fecha inválida en git log: {fecha}"))?
+            .with_timezone(&Utc);
+        commits.push(CommitLog {
+            hash: hash.to_owned(),
+            fecha,
+            autor: autor.to_owned(),
+            mensaje: mensaje.trim().to_owned(),
+            decoraciones: decoraciones.to_owned(),
+            archivos: archivos
+                .lines()
+                .map(str::trim)
+                .filter(|archivo| !archivo.is_empty())
+                .take(TOPE_ARCHIVOS_POR_COMMIT)
+                .map(str::to_owned)
+                .collect(),
+        });
+    }
+    Ok(commits)
+}
+
+/// Carpeta común del repositorio (`git rev-parse --git-common-dir`), absoluta. La comparten un
+/// checkout y todos sus worktrees: sirve para reconocer que dos ubicaciones tienen la misma
+/// historia.
+pub fn directorio_comun(carpeta: &Path) -> Result<std::path::PathBuf> {
+    let salida = ejecutar(comando(carpeta).args([
+        "rev-parse",
+        "--path-format=absolute",
+        "--git-common-dir",
+    ]))?;
+    Ok(std::path::PathBuf::from(texto(salida)))
+}
+
+/// `true` si `commit` está en la historia de `rama` (`git merge-base --is-ancestor`).
+pub fn contiene(carpeta: &Path, rama: &str, commit: &str) -> Result<bool> {
+    let salida = comando(carpeta)
+        .args(["merge-base", "--is-ancestor", "--end-of-options", commit, rama])
+        .output()
+        .context("ejecutar git en el proyecto")?;
+    // `--is-ancestor` responde con el código de salida: 0 sí, 1 no; cualquier otro es un error.
+    if salida.status.code() == Some(1) {
+        return Ok(false);
+    }
+    comprobar(salida)?;
+    Ok(true)
 }
 
 fn comando(carpeta: &Path) -> Command {

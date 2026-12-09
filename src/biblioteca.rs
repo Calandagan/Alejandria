@@ -13,7 +13,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use toml::Value;
 
 use crate::documento::{parsear, serializar};
-use crate::modelo::{Acta, Cambio, nuevo_id};
+use crate::modelo::{Acta, Cambio, Decision, Idea, PaginaComponente, Revision, nuevo_id};
 use crate::secretos::{Filtro, recortar};
 
 const EDAD_MAXIMA_INDEX_LOCK: Duration = Duration::from_secs(10 * 60);
@@ -112,12 +112,136 @@ impl Biblioteca {
         let proyecto = self.filtro.filtrar(proyecto).texto;
         let ruta = componente(&proyecto)?.join("FICHA.md");
         let texto = self.filtro.filtrar(texto).texto;
-        let mut autor = self.filtro.filtrar(autor).texto;
-        if !autor.contains('<') {
-            autor = format!("{} <agente@alejandria.local>", nombre_git(&autor));
-        }
+        let autor = self.autor_git(autor);
         let _turno = self.bloquear()?;
         self.escribir(&ruta, &texto, &autor, "Guardar ficha")
+    }
+
+    pub fn guardar_idea(&self, idea: &Idea, cuerpo: &str, autor: &str) -> Result<()> {
+        let (idea, _) = self.filtrar_encabezado(idea, None)?;
+        let ruta = ruta_plana(&idea.proyecto, "ideas", &idea.id)?;
+        self.guardar_documento(&idea, &ruta, cuerpo, autor, "Guardar idea")
+    }
+
+    pub fn guardar_decision(&self, decision: &Decision, cuerpo: &str, autor: &str) -> Result<()> {
+        let (decision, _) = self.filtrar_encabezado(decision, None)?;
+        let ruta = ruta_plana(&decision.proyecto, "decisiones", &decision.id)?;
+        self.guardar_documento(&decision, &ruta, cuerpo, autor, "Guardar decisión")
+    }
+
+    pub fn guardar_componente(&self, pagina: &PaginaComponente, cuerpo: &str, autor: &str) -> Result<()> {
+        let (pagina, _) = self.filtrar_encabezado(pagina, None)?;
+        let ruta = ruta_plana(&pagina.proyecto, "componentes", &pagina.componente)?;
+        self.guardar_documento(&pagina, &ruta, cuerpo, autor, "Guardar componente")
+    }
+
+    pub fn guardar_revision(&self, proyecto: &str, revision: &Revision, autor: &str) -> Result<()> {
+        let (revision, _) = self.filtrar_encabezado(revision, None)?;
+        let ruta = componente(proyecto)?.join("revision.toml");
+        let texto = toml::to_string(&revision).context("serializar la revisión")?;
+        let autor = self.autor_git(autor);
+        let _turno = self.bloquear()?;
+        self.escribir(&ruta, &texto, &autor, "Guardar revisión")
+    }
+
+    /// Escribe un documento con encabezado TOML; el encabezado ya viene filtrado.
+    fn guardar_documento<T: Serialize>(
+        &self,
+        encabezado: &T,
+        ruta: &Path,
+        cuerpo: &str,
+        autor: &str,
+        mensaje: &str,
+    ) -> Result<()> {
+        let cuerpo = self.filtro.filtrar(cuerpo).texto;
+        let autor = self.autor_git(autor);
+        let _turno = self.bloquear()?;
+        self.escribir(ruta, &serializar(encabezado, &cuerpo)?, &autor, mensaje)
+    }
+
+    /// Un autor sin correo recibe el de los agentes de la biblioteca.
+    fn autor_git(&self, autor: &str) -> String {
+        let autor = self.filtro.filtrar(autor).texto;
+        if autor.contains('<') {
+            autor
+        } else {
+            format!("{} <agente@alejandria.local>", nombre_git(&autor))
+        }
+    }
+
+    pub fn borrar_cambio(&self, proyecto: &str, id: &str, autor: &str) -> Result<()> {
+        let autor = self.autor_git(autor);
+        let _turno = self.bloquear()?;
+        let Some(ruta) = self.buscar(proyecto, "cambios", id)? else {
+            return Ok(());
+        };
+        let relativa = ruta
+            .strip_prefix(&self.raiz)
+            .context("el cambio quedó fuera de la biblioteca")?;
+        self.quitar(relativa, &autor, "Borrar cambio")
+    }
+
+    pub fn borrar_idea(&self, proyecto: &str, id: &str, autor: &str) -> Result<()> {
+        let ruta = ruta_plana(proyecto, "ideas", id)?;
+        let autor = self.autor_git(autor);
+        let _turno = self.bloquear()?;
+        self.quitar(&ruta, &autor, "Borrar idea")
+    }
+
+    pub fn borrar_decision(&self, proyecto: &str, id: &str, autor: &str) -> Result<()> {
+        let ruta = ruta_plana(proyecto, "decisiones", id)?;
+        let autor = self.autor_git(autor);
+        let _turno = self.bloquear()?;
+        self.quitar(&ruta, &autor, "Borrar decisión")
+    }
+
+    pub fn borrar_componente(&self, proyecto: &str, componente: &str, autor: &str) -> Result<()> {
+        let ruta = ruta_plana(proyecto, "componentes", componente)?;
+        let autor = self.autor_git(autor);
+        let _turno = self.bloquear()?;
+        self.quitar(&ruta, &autor, "Borrar componente")
+    }
+
+    pub fn borrar_ficha(&self, proyecto: &str, autor: &str) -> Result<()> {
+        let ruta = componente(proyecto)?.join("FICHA.md");
+        let autor = self.autor_git(autor);
+        let _turno = self.bloquear()?;
+        self.quitar(&ruta, &autor, "Borrar ficha")
+    }
+
+    // Igual que `escribir`: el llamador conserva ambos candados hasta que termina el commit o la
+    // restauración. Un archivo que no existe ya está borrado.
+    fn quitar(&self, relativa: &Path, autor: &str, mensaje: &str) -> Result<()> {
+        let ruta = self.ruta_interna(relativa)?;
+        let Some(anterior) = opcional(fs::read(&ruta))? else {
+            return Ok(());
+        };
+        limpiar_index_lock(&self.raiz)?;
+        let en_indice = ejecutar(self.comando_git()?.args(["ls-files", "-z", "--"]).arg(relativa))?;
+        if en_indice.is_empty() {
+            // Nunca llegó a Git, así que no hay nada que registrar.
+            return fs::remove_file(&ruta).context("borrar el documento");
+        }
+        let resultado = (|| -> Result<()> {
+            ejecutar(self.comando_git()?.args(["rm", "--force", "--quiet", "--"]).arg(relativa))?;
+            let mut commit = self.comando_git()?;
+            commit.args(["commit", "--author", autor, "-m", mensaje, "--"]);
+            ejecutar(commit.arg(relativa))?;
+            Ok(())
+        })();
+        if let Err(error) = resultado {
+            // `git rm` también retira la carpeta si queda vacía.
+            let restaurado = ruta
+                .parent()
+                .context("falta la carpeta del documento")
+                .and_then(|carpeta| Ok(fs::create_dir_all(carpeta)?))
+                .and_then(|()| escribir_atomico(&ruta, &anterior));
+            restaurado.with_context(|| format!("{error:#}; tampoco se pudo restaurar el documento"))?;
+            ejecutar(self.comando_git()?.args(["reset", "--quiet", "HEAD", "--"]).arg(relativa))
+                .with_context(|| format!("{error:#}; tampoco se pudo restaurar el índice"))?;
+            return Err(error);
+        }
+        Ok(())
     }
 
     // El recorrido incluye listas, opcionales y estructuras anidadas antes de escribir.
@@ -203,6 +327,35 @@ impl Biblioteca {
         self.leer_documento(proyecto, "cambios", id)
     }
 
+    pub fn leer_idea(&self, proyecto: &str, id: &str) -> Result<(Idea, String)> {
+        let _turno = self.bloquear()?;
+        self.leer_plano(proyecto, "ideas", id)?.context("no se encontró la idea")
+    }
+
+    pub fn leer_decision(&self, proyecto: &str, id: &str) -> Result<(Decision, String)> {
+        let _turno = self.bloquear()?;
+        self.leer_plano(proyecto, "decisiones", id)?.context("no se encontró la decisión")
+    }
+
+    pub fn leer_componente(
+        &self,
+        proyecto: &str,
+        componente: &str,
+    ) -> Result<Option<(PaginaComponente, String)>> {
+        let _turno = self.bloquear()?;
+        self.leer_plano(proyecto, "componentes", componente)
+    }
+
+    /// Sin `revision.toml` no hay nada revisado todavía.
+    pub fn leer_revision(&self, proyecto: &str) -> Result<Revision> {
+        let _turno = self.bloquear()?;
+        let ruta = self.ruta_interna(&componente(proyecto)?.join("revision.toml"))?;
+        match opcional(fs::read_to_string(&ruta))? {
+            Some(texto) => toml::from_str(&texto).with_context(|| format!("leer {}", ruta.display())),
+            None => Ok(Revision::default()),
+        }
+    }
+
     fn leer_documento<T: DeserializeOwned>(
         &self,
         proyecto: &str,
@@ -243,6 +396,58 @@ impl Biblioteca {
         Ok(cambios)
     }
 
+    pub fn listar_ideas(&self, proyecto: &str) -> Result<Vec<(Idea, String)>> {
+        let _turno = self.bloquear()?;
+        self.listar_planos(proyecto, "ideas")
+    }
+
+    pub fn listar_decisiones(&self, proyecto: &str) -> Result<Vec<(Decision, String)>> {
+        let _turno = self.bloquear()?;
+        self.listar_planos(proyecto, "decisiones")
+    }
+
+    pub fn listar_componentes(&self, proyecto: &str) -> Result<Vec<(PaginaComponente, String)>> {
+        let _turno = self.bloquear()?;
+        self.listar_planos(proyecto, "componentes")
+    }
+
+    /// Lee un documento de una carpeta sin subcarpetas por fecha. Sin archivo, devuelve `None`.
+    fn leer_plano<T: DeserializeOwned>(
+        &self,
+        proyecto: &str,
+        clase: &str,
+        nombre: &str,
+    ) -> Result<Option<(T, String)>> {
+        let ruta = self.ruta_interna(&ruta_plana(proyecto, clase, nombre)?)?;
+        if !ruta.try_exists()? {
+            return Ok(None);
+        }
+        leer(&ruta).map(Some)
+    }
+
+    /// Los documentos legibles de una carpeta sin subcarpetas por fecha, en orden de nombre.
+    fn listar_planos<T: DeserializeOwned>(&self, proyecto: &str, clase: &str) -> Result<Vec<(T, String)>> {
+        let carpeta = self.ruta_interna(&componente(proyecto)?.join(clase))?;
+        let mut rutas = Vec::new();
+        let Some(archivos) = opcional(fs::read_dir(carpeta))? else { return Ok(Vec::new()) };
+        for archivo in archivos {
+            let archivo = archivo?;
+            let ruta = archivo.path();
+            if archivo.file_type()?.is_file() && ruta.extension() == Some(OsStr::new("md")) {
+                rutas.push(ruta);
+            }
+        }
+        rutas.sort_unstable();
+        let mut documentos = Vec::new();
+        for ruta in rutas {
+            match leer(&ruta) {
+                Ok(documento) => documentos.push(documento),
+                Err(error) => tracing::warn!(ruta = %ruta.display(), %error, "Se omitió un documento ilegible"),
+            }
+        }
+        Ok(documentos)
+    }
+
     fn documentos(&self, proyecto: &str, clase: &str) -> Result<Vec<PathBuf>> {
         let carpeta = self.ruta_interna(&componente(proyecto)?.join(clase))?;
         let mut rutas = Vec::new();
@@ -275,6 +480,11 @@ fn carpeta_mes(proyecto: &str, clase: &str, fecha: DateTime<Utc>) -> Result<Path
     Ok(componente(proyecto)?.join(clase).join(fecha.format("%Y/%m").to_string()))
 }
 
+/// `<proyecto>/<clase>/<nombre>.md`, para lo que se guarda sin subcarpetas por fecha.
+fn ruta_plana(proyecto: &str, clase: &str, nombre: &str) -> Result<PathBuf> {
+    Ok(componente(proyecto)?.join(clase).join(format!("{}.md", componente(nombre)?.display())))
+}
+
 fn componente(nombre: &str) -> Result<&Path> {
     let ruta = Path::new(nombre);
     ensure!(ruta.file_name() == Some(OsStr::new(nombre)) && !nombre.is_empty()
@@ -287,7 +497,7 @@ fn leer<T: DeserializeOwned>(ruta: &Path) -> Result<(T, String)> {
     parsear(&fs::read_to_string(ruta)?).with_context(|| format!("leer {}", ruta.display()))
 }
 
-fn escribir_atomico(ruta: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn escribir_atomico(ruta: &Path, bytes: &[u8]) -> Result<()> {
     let carpeta = ruta.parent().context("falta la carpeta del documento")?;
     let nombre = ruta.file_name().context("falta el nombre del documento")?.to_string_lossy();
     for _ in 0..100 {

@@ -11,12 +11,17 @@ use axum::response::{IntoResponse, Response};
 
 use crate::biblioteca::Biblioteca;
 use crate::config::Config;
-use crate::conversaciones::{self, Lector, LectorClaudeCode, LectorCodex};
+use crate::conversaciones::{
+    self, Lector, LectorAntigravity, LectorClaudeCode, LectorCodex, LectorOpenCode,
+};
 use crate::escriba::{Escriba, proveedor::Proveedor};
 use crate::indice::Indice;
 use crate::proyectos::cargar_proyectos;
 use crate::secretos::{Exclusiones, Filtro};
-use crate::servicio::herramientas::{Estado, doc_de_acta, doc_de_cambio, doc_de_ficha};
+use crate::servicio::herramientas::{
+    Estado, doc_de_acta, doc_de_cambio, doc_de_componente, doc_de_decision, doc_de_ficha,
+    doc_de_idea,
+};
 use crate::servicio::{mcp::ruta_mcp, web::ruta_web};
 use crate::vigilante::{LECTOR_DOCUMENTOS, Vigilante};
 
@@ -49,15 +54,30 @@ pub fn armar(
         exclusiones: exclusiones.clone(),
     });
 
-    let lectores: Vec<Box<dyn Lector>> = vec![
+    let raiz_codex = config.resolver(raiz, hogar, &config.fuentes.codex);
+    let mut lectores: Vec<Box<dyn Lector>> = vec![
         Box::new(LectorClaudeCode {
             raiz: config.resolver(raiz, hogar, &config.fuentes.claude_code),
         }),
         Box::new(LectorCodex {
-            raiz: config.resolver(raiz, hogar, &config.fuentes.codex),
+            // Codex guarda las sesiones archivadas junto a la carpeta de sesiones.
+            archivadas: raiz_codex
+                .parent()
+                .map(|padre| padre.join("archived_sessions")),
+            raiz: raiz_codex,
             dias: config.vigilante.dias_codex,
         }),
     ];
+    if let Some(base) = &config.fuentes.opencode {
+        lectores.push(Box::new(LectorOpenCode {
+            base: config.resolver(raiz, hogar, base),
+        }));
+    }
+    if let Some(origen) = &config.fuentes.antigravity {
+        lectores.push(Box::new(LectorAntigravity {
+            raiz: config.resolver(raiz, hogar, origen),
+        }));
+    }
     let vigilante = Arc::new(Vigilante {
         biblioteca: biblioteca.clone(),
         indice: Indice::abrir(&datos.join("indice.db"))?,
@@ -79,6 +99,7 @@ pub fn armar(
             .map(|escriba| escriba.tope_tokens_diario)
             .unwrap_or(2_000_000),
         exclusiones,
+        datos,
     });
 
     Ok(App {
@@ -118,6 +139,18 @@ pub fn reindexar(app: &App) -> Result<usize> {
             app.estado
                 .indice
                 .indexar(&doc_de_ficha(&proyecto.slug, &ficha))?;
+            cantidad += 1;
+        }
+        for (idea, cuerpo) in app.estado.biblioteca.listar_ideas(&proyecto.slug)? {
+            app.estado.indice.indexar(&doc_de_idea(&idea, &cuerpo))?;
+            cantidad += 1;
+        }
+        for (decision, cuerpo) in app.estado.biblioteca.listar_decisiones(&proyecto.slug)? {
+            app.estado.indice.indexar(&doc_de_decision(&decision, &cuerpo))?;
+            cantidad += 1;
+        }
+        for (pagina, cuerpo) in app.estado.biblioteca.listar_componentes(&proyecto.slug)? {
+            app.estado.indice.indexar(&doc_de_componente(&pagina, &cuerpo))?;
             cantidad += 1;
         }
 

@@ -6,7 +6,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
-use chrono::Local;
+use chrono::{Local, Utc};
 use clap::{Parser, Subcommand};
 use tracing::{Level, Subscriber};
 use tracing_appender::non_blocking::WorkerGuard;
@@ -19,6 +19,8 @@ use tracing_subscriber::{EnvFilter, Layer, prelude::*};
 use alejandria::app::{self, App};
 use alejandria::config::Config;
 use alejandria::escriba::proveedor::{Proveedor, ProveedorComando, Respuesta};
+use alejandria::proyectos::cargar_proyectos;
+use alejandria::reconstruccion;
 
 #[derive(Parser)]
 #[command(name = "alejandria", about = "Biblioteca local de documentación de proyectos")]
@@ -33,6 +35,8 @@ enum Comando {
     Servir,
     /// Reconstruye el índice a partir de la biblioteca y sus documentos.
     Reindexar,
+    /// Copia todas las conversaciones pasadas de las ubicaciones de los proyectos, no solo las recientes.
+    Importar,
     /// Genera la ficha actual de un proyecto.
     Ficha { slug: String },
     /// Muestra la cola de trabajo y el uso del día.
@@ -43,6 +47,19 @@ enum Comando {
         id: Option<String>,
         #[arg(long, conflicts_with = "id")]
         todos: bool,
+    },
+    /// Reconstruye la historia de un proyecto: estima el costo, aprueba un presupuesto o muestra el progreso.
+    Reconstruir {
+        slug: String,
+        /// Arma el inventario y los lotes, y muestra la estimación de tokens.
+        #[arg(long)]
+        estimar: bool,
+        /// Aprueba la reconstrucción con este presupuesto de tokens.
+        #[arg(long, value_name = "TOKENS", conflicts_with = "estimar")]
+        aprobar: Option<u64>,
+        /// Borra lo escrito por la reconstrucción anterior antes de estimar de nuevo.
+        #[arg(long, requires = "estimar")]
+        rehacer: bool,
     },
 }
 
@@ -98,6 +115,12 @@ async fn ejecutar(cli: Cli, config: &Config, raiz: &Path, hogar: &Path) -> Resul
             println!("Documentos indexados: {cantidad}");
             Ok(())
         }
+        Comando::Importar => {
+            let app = armar_app(config, raiz, hogar)?;
+            let copiadas = app.vigilante.pasada_historica()?;
+            println!("Conversaciones copiadas: {copiadas}");
+            Ok(())
+        }
         Comando::Ficha { slug } => {
             if config.escriba.is_none() {
                 bail!("El escriba no está configurado; instala el CLI antes de generar fichas.");
@@ -119,6 +142,44 @@ async fn ejecutar(cli: Cli, config: &Config, raiz: &Path, hogar: &Path) -> Resul
             let objetivo = if todos { None } else { id.as_deref() };
             let cantidad = app.estado.indice.reintentar_trabajos(objetivo)?;
             println!("Se reprogramaron {cantidad} trabajos en error.");
+            Ok(())
+        }
+        Comando::Reconstruir { slug, estimar, aprobar, rehacer } => {
+            let app = armar_app(config, raiz, hogar)?;
+            let biblioteca = app.estado.biblioteca.raiz();
+            let Some(proyecto) = cargar_proyectos(biblioteca)?
+                .into_iter()
+                .find(|proyecto| proyecto.slug == slug)
+            else {
+                bail!("No hay ningún proyecto {slug} en la biblioteca.");
+            };
+            let indice = &app.estado.indice;
+            let datos = &app.escriba.datos;
+            if rehacer {
+                let rehecho = app.escriba.rehacer_reconstruccion(&proyecto)?;
+                println!(
+                    "Reconstrucción anterior borrada: {} cambios, {} ideas, {} decisiones, {} componentes{}.",
+                    rehecho.cambios,
+                    rehecho.ideas,
+                    rehecho.decisiones,
+                    rehecho.componentes,
+                    if rehecho.ficha { " y la ficha" } else { "" }
+                );
+            }
+            if estimar {
+                let plan = reconstruccion::estimar(indice, biblioteca, &proyecto, datos, Utc::now())?;
+                println!("{}", reconstruccion::informe_estimacion(&plan));
+            } else if let Some(tokens) = aprobar {
+                let encolados = reconstruccion::aprobar(indice, &proyecto, datos, tokens, Utc::now())?;
+                println!("Trabajos encolados: {encolados}");
+            } else {
+                match reconstruccion::progreso(indice, datos, &slug)? {
+                    Some(linea) => println!("{linea}"),
+                    None => println!(
+                        "No hay una reconstrucción aprobada de {slug}: usa --estimar y después --aprobar <tokens>."
+                    ),
+                }
+            }
             Ok(())
         }
     }
@@ -151,6 +212,15 @@ async fn servir(config: &Config, app: App, token: Option<String>) -> Result<()> 
         }
         Ok(_) => {}
         Err(error) => tracing::error!("Falló el barrido inicial de actas: {error:#}"),
+    }
+    // Una reconstrucción aprobada que quedó sin trabajo vivo (el servidor se detuvo entre terminar
+    // un trabajo y encolar la fase siguiente, por ejemplo) vuelve a avanzar.
+    match app.escriba.avanzar_reconstrucciones() {
+        Ok(encolados) if encolados > 0 => {
+            tracing::info!(encolados, "Se encolaron trabajos de reconstrucción al iniciar");
+        }
+        Ok(_) => {}
+        Err(error) => tracing::error!("Falló el avance inicial de las reconstrucciones: {error:#}"),
     }
     iniciar_barrido_periodico(Arc::clone(&app.escriba));
 
@@ -186,6 +256,11 @@ fn mostrar_estado(app: &App, escriba_configurado: bool) -> Result<()> {
         Some(costo) => println!("Costo de hoy: {costo:.4} USD"),
         None => println!("Costo de hoy: sin datos"),
     }
+    for proyecto in cargar_proyectos(app.estado.biblioteca.raiz())? {
+        if let Some(linea) = reconstruccion::progreso(&app.estado.indice, &app.escriba.datos, &proyecto.slug)? {
+            println!("{linea}");
+        }
+    }
     if !escriba_configurado {
         println!("El escriba no está configurado; los trabajos quedan pendientes de procesar.");
     }
@@ -198,14 +273,23 @@ fn iniciar_barrido_periodico(escriba: Arc<alejandria::escriba::Escriba>) {
         intervalo.tick().await;
         loop {
             intervalo.tick().await;
-            let escriba = Arc::clone(&escriba);
-            match tokio::task::spawn_blocking(move || escriba.barrer_actas_huerfanas()).await {
+            let actas = Arc::clone(&escriba);
+            match tokio::task::spawn_blocking(move || actas.barrer_actas_huerfanas()).await {
                 Ok(Ok(encoladas)) if encoladas > 0 => {
                     tracing::info!(encoladas, "Se encolaron actas sin trabajo vivo en el barrido periódico");
                 }
                 Ok(Ok(_)) => {}
                 Ok(Err(error)) => tracing::error!("Falló el barrido periódico de actas: {error:#}"),
                 Err(error) => tracing::error!("Falló el hilo del barrido de actas: {error}"),
+            }
+            let reconstrucciones = Arc::clone(&escriba);
+            match tokio::task::spawn_blocking(move || reconstrucciones.avanzar_reconstrucciones()).await {
+                Ok(Ok(encolados)) if encolados > 0 => {
+                    tracing::info!(encolados, "Se encolaron trabajos de reconstrucción en el barrido periódico");
+                }
+                Ok(Ok(_)) => {}
+                Ok(Err(error)) => tracing::error!("Falló el avance periódico de las reconstrucciones: {error:#}"),
+                Err(error) => tracing::error!("Falló el hilo del avance de las reconstrucciones: {error}"),
             }
         }
     });
@@ -421,5 +505,32 @@ mod tests {
         assert!(matches!(cli.comando, Comando::Reintentar { id: None, todos: true }));
 
         assert!(Cli::try_parse_from(["alejandria", "reintentar", "A-1", "--todos"]).is_err());
+    }
+
+    #[test]
+    fn reconstruir_acepta_estimar_o_aprobar_pero_no_ambos() {
+        let cli = Cli::try_parse_from(["alejandria", "reconstruir", "demo", "--estimar"]).unwrap();
+        assert!(matches!(
+            cli.comando,
+            Comando::Reconstruir { slug, estimar: true, aprobar: None, .. } if slug == "demo"
+        ));
+
+        let cli = Cli::try_parse_from(["alejandria", "reconstruir", "demo", "--aprobar", "250000"]).unwrap();
+        assert!(matches!(
+            cli.comando,
+            Comando::Reconstruir { estimar: false, aprobar: Some(250_000), .. }
+        ));
+
+        let cli = Cli::try_parse_from(["alejandria", "reconstruir", "demo"]).unwrap();
+        assert!(matches!(cli.comando, Comando::Reconstruir { estimar: false, aprobar: None, .. }));
+
+        assert!(
+            Cli::try_parse_from(["alejandria", "reconstruir", "demo", "--estimar", "--aprobar", "1"]).is_err()
+        );
+
+        // `--rehacer` solo tiene sentido junto con `--estimar`.
+        let cli = Cli::try_parse_from(["alejandria", "reconstruir", "demo", "--estimar", "--rehacer"]).unwrap();
+        assert!(matches!(cli.comando, Comando::Reconstruir { estimar: true, rehacer: true, .. }));
+        assert!(Cli::try_parse_from(["alejandria", "reconstruir", "demo", "--rehacer"]).is_err());
     }
 }

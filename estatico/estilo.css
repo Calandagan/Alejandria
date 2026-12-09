@@ -96,7 +96,8 @@ article {
 }
 
 .filtros,
-.busqueda {
+.busqueda,
+.formulario {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr));
   align-items: end;
@@ -168,7 +169,8 @@ footer {
   }
 
   .filtros,
-  .busqueda {
+  .busqueda,
+  .formulario {
     grid-template-columns: minmax(0, 1fr);
   }
 }

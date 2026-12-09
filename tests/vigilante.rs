@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
 
 use alejandria::biblioteca::Biblioteca;
 use alejandria::config::{
@@ -41,6 +42,8 @@ fn config(datos: &Path, patrones: Vec<String>) -> Config {
         fuentes: ConfigFuentes {
             claude_code: String::new(),
             codex: String::new(),
+            opencode: None,
+            antigravity: None,
         },
         exclusiones: ConfigExclusiones {
             patrones,
@@ -228,6 +231,7 @@ fn vigilante_copia_solo_lo_del_proyecto() {
         Box::new(LectorClaudeCode { raiz: raiz_claude }),
         Box::new(LectorCodex {
             raiz: raiz_codex,
+            archivadas: None,
             dias: 3,
         }),
     ];
@@ -245,6 +249,51 @@ fn vigilante_copia_solo_lo_del_proyecto() {
         .obtener("conv:codex:sesion-codex")
         .unwrap()
         .is_none());
+}
+
+#[test]
+fn pasada_historica_copia_sesiones_viejas() {
+    let temporal = tempfile::tempdir().unwrap();
+    let raiz_biblioteca = temporal.path().join("datos/biblioteca");
+    escribir_proyecto(&raiz_biblioteca);
+
+    // Una sesión de hace 30 días, con el `cwd` dentro del proyecto.
+    let raiz_codex = temporal.path().join("fuentes/codex");
+    let carpeta_codex = raiz_codex.join("2026/01/02");
+    fs::create_dir_all(&carpeta_codex).unwrap();
+    let contenido = fs::read_to_string(fixture("codex_min.jsonl")).unwrap();
+    let mut lineas: Vec<String> = contenido.lines().map(str::to_owned).collect();
+    let mut primera: serde_json::Value = serde_json::from_str(&lineas[0]).unwrap();
+    primera["payload"]["cwd"] = serde_json::Value::String(r"D:\Trabajo\Motor de Datos\src".to_owned());
+    lineas[0] = primera.to_string();
+    let vieja = carpeta_codex.join("rollout-vieja.jsonl");
+    fs::write(&vieja, lineas.join("\n") + "\n").unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&vieja)
+        .unwrap()
+        .set_modified(SystemTime::now() - Duration::from_secs(30 * 86_400))
+        .unwrap();
+
+    let lectores: Vec<Box<dyn Lector>> = vec![Box::new(LectorCodex {
+        raiz: raiz_codex,
+        archivadas: None,
+        dias: 3,
+    })];
+    let vigilante = vigilante(temporal.path(), lectores, vec![]);
+
+    assert_eq!(vigilante.pasada_conversaciones().unwrap(), 0);
+    assert_eq!(vigilante.pasada_historica().unwrap(), 1);
+    assert!(raiz_biblioteca
+        .join("motor-de-datos/conversaciones/codex/sesion-codex.md")
+        .is_file());
+    assert!(vigilante
+        .indice
+        .obtener("conv:codex:sesion-codex")
+        .unwrap()
+        .is_some());
+    // La firma no cambió: la segunda pasada no copia nada.
+    assert_eq!(vigilante.pasada_historica().unwrap(), 0);
 }
 
 #[test]
@@ -726,4 +775,109 @@ fn ubicacion_git_dentro_de_una_carpeta_la_recorre_git() {
         .obtener(&id_doc(&worktree.join("ignorada/b.md")))
         .unwrap()
         .is_none());
+}
+
+/// Crea `<proyecto>/handoffs/demo.zip` con `tar.exe -a -cf` a partir de los archivos dados
+/// (rutas relativas al proyecto) y después los borra: lo que se indexe tiene que salir del zip.
+#[cfg(windows)]
+fn crear_zip_de_traspaso(proyecto: &Path, archivos: &[(&str, &[u8])]) {
+    fs::create_dir_all(proyecto.join("handoffs")).unwrap();
+    for (nombre, contenido) in archivos {
+        let ruta = proyecto.join(nombre);
+        fs::create_dir_all(ruta.parent().unwrap()).unwrap();
+        fs::write(ruta, contenido).unwrap();
+    }
+    let tar = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32/tar.exe");
+    let salida = Command::new(tar)
+        .current_dir(proyecto)
+        .args(["-a", "-cf", "handoffs/demo.zip"])
+        .args(archivos.iter().map(|(nombre, _)| *nombre))
+        .output()
+        .unwrap();
+    assert!(salida.status.success(), "{}", String::from_utf8_lossy(&salida.stderr));
+    for (nombre, _) in archivos {
+        fs::remove_file(proyecto.join(nombre)).unwrap();
+    }
+}
+
+/// Registra el proyecto `demo` con una ubicación `carpeta`, `exclusiones` y los zips de `handoffs/`.
+#[cfg(windows)]
+fn registrar_proyecto_con_zips(raiz_biblioteca: &Path, proyecto: &Path, exclusiones: &str) {
+    let carpeta = raiz_biblioteca.join("demo");
+    fs::create_dir_all(&carpeta).unwrap();
+    fs::write(
+        carpeta.join("proyecto.toml"),
+        format!(
+            "nombre = \"Demo\"\nslug = \"demo\"\nexclusiones = [{exclusiones}]\n\n\
+             [[ubicaciones]]\nruta = \"{}\"\ntipo = \"carpeta\"\n\n\
+             [reconstruccion]\nzips = [\"handoffs/**/*.zip\"]\n",
+            barras(proyecto)
+        ),
+    )
+    .unwrap();
+}
+
+#[cfg(windows)]
+#[test]
+fn zip_lee_solo_md_y_txt_filtrados() {
+    let temporal = tempfile::tempdir().unwrap();
+    let raiz_biblioteca = temporal.path().join("datos/biblioteca");
+    let proyecto = temporal.path().join("proyecto");
+    // Canarios reutilizados de `tests/secretos.rs`.
+    crear_zip_de_traspaso(
+        &proyecto,
+        &[
+            ("notas.md", b"Notas de traspaso\nghp_CANARIOabcdefghijklmnopqrstuvwxyz0123\n"),
+            (".env", b"AWS=AKIACANARIO123456789\n"),
+            ("datos.bin", &[0u8, 159, 146, 150]),
+        ],
+    );
+    registrar_proyecto_con_zips(&raiz_biblioteca, &proyecto, "");
+    let vigilante = vigilante(temporal.path(), Vec::new(), vec!["**/.env*".to_owned()]);
+
+    assert_eq!(vigilante.pasada_documentos().unwrap(), 1);
+    // La firma del zip evita releerlo.
+    assert_eq!(vigilante.pasada_documentos().unwrap(), 0);
+
+    let id = format!("{}!notas.md", id_doc(&proyecto.join("handoffs/demo.zip")));
+    let notas = vigilante.indice.obtener(&id).unwrap().expect("falta el miembro notas.md");
+    assert!(notas.cuerpo.contains("Notas de traspaso"), "{}", notas.cuerpo);
+    assert!(notas.cuerpo.contains("[secreto eliminado"), "{}", notas.cuerpo);
+    let documentos = vigilante.indice.documentos_de_proyecto("demo").unwrap();
+    assert_eq!(documentos.len(), 1, "{documentos:#?}");
+    for documento in &documentos {
+        assert!(!documento.id.contains(".env") && !documento.id.contains("datos.bin"), "{}", documento.id);
+        assert!(!documento.cuerpo.contains("ghp_CANARIO"), "{}", documento.cuerpo);
+        assert!(!documento.cuerpo.contains("AKIACANARIO"), "{}", documento.cuerpo);
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn zip_respeta_las_exclusiones_de_carpetas_y_archivos() {
+    let temporal = tempfile::tempdir().unwrap();
+    let raiz_biblioteca = temporal.path().join("datos/biblioteca");
+    let proyecto = temporal.path().join("proyecto");
+    crear_zip_de_traspaso(
+        &proyecto,
+        &[
+            ("ok.md", b"Notas que entran"),
+            // `**/private` excluye la carpeta en disco; dentro del zip tiene que valer igual.
+            ("private/notas.md", b"Notas de una carpeta excluida"),
+            ("borrador.md", b"Excluido por un patron de archivo del proyecto"),
+        ],
+    );
+    registrar_proyecto_con_zips(&raiz_biblioteca, &proyecto, "\"**/borrador.md\"");
+    let vigilante = vigilante(temporal.path(), Vec::new(), vec!["**/private".to_owned()]);
+
+    assert_eq!(vigilante.pasada_documentos().unwrap(), 1);
+
+    let ids: Vec<String> = vigilante
+        .indice
+        .documentos_de_proyecto("demo")
+        .unwrap()
+        .into_iter()
+        .map(|documento| documento.id)
+        .collect();
+    assert_eq!(ids, [format!("{}!ok.md", id_doc(&proyecto.join("handoffs/demo.zip")))]);
 }

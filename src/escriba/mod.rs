@@ -11,6 +11,7 @@ mod proceso;
 pub mod proveedor;
 
 use std::collections::HashSet;
+use std::fmt::{self, Write as _};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -27,6 +28,7 @@ use crate::git;
 use crate::indice::{Indice, TipoTrabajo, Trabajo, Uso};
 use crate::modelo::{Acta, ArchivoTocado, Cambio, Origen, id_cambio_de_acta};
 use crate::proyectos::{ProyectoConfig, cargar_proyectos, esta_dentro_de, normalizar};
+use crate::reconstruccion;
 use crate::servicio::herramientas::{doc_de_cambio, doc_de_ficha};
 use crate::secretos::{Exclusiones, Filtro, recortar};
 use campos::{
@@ -48,10 +50,14 @@ const MAX_ESPERAS_FRESCURA: u32 = 5;
 /// trabajo en error.
 const ESPERAS_REINTENTO_MINUTOS: [i64; 5] = [1, 5, 15, 60, 60];
 const ESPERA_DISPONIBILIDAD_MINUTOS: i64 = 60;
-const CIERRE_CORRECCION_CAMBIO: &str = "Corrígela y devuelve solo el JSON solicitado, sin bloque de código.";
-const CIERRE_CORRECCION_FICHA: &str =
+pub(crate) const CIERRE_CORRECCION_CAMBIO: &str =
+    "Corrígela y devuelve solo el JSON solicitado, sin bloque de código.";
+pub(crate) const CIERRE_CORRECCION_FICHA: &str =
     "Corrígela y devuelve solo la ficha en Markdown, sin bloque de código ni texto adicional.";
 const TOPE_DIARIO_ALCANZADO: &str = "Se alcanzó el tope diario de tokens del escriba.";
+/// Error de un trabajo de reconstrucción que ya no cabe en el presupuesto aprobado. No se
+/// reintenta: el trabajo espera en error a que `reconstruccion::aprobar` lo reabra.
+pub const PRESUPUESTO_AGOTADO: &str = "Se alcanzó el presupuesto aprobado de la reconstrucción.";
 
 pub struct Escriba {
     pub biblioteca: Biblioteca,
@@ -60,6 +66,18 @@ pub struct Escriba {
     pub proveedor: Arc<dyn Proveedor>,
     pub tope_tokens_diario: u64,
     pub exclusiones: Exclusiones,
+    /// Carpeta de datos: la reconstrucción guarda ahí su plan, sus hechos y sus manifiestos.
+    pub datos: PathBuf,
+}
+
+/// Lo que `rehacer_reconstruccion` borró de la corrida anterior.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Rehecho {
+    pub cambios: usize,
+    pub ideas: usize,
+    pub decisiones: usize,
+    pub componentes: usize,
+    pub ficha: bool,
 }
 
 impl Escriba {
@@ -116,6 +134,8 @@ impl Escriba {
         let cambio_id = id_cambio_de_acta(&acta.id);
         if let Ok((cambio, cuerpo)) = self.biblioteca.leer_cambio(&acta.proyecto, &cambio_id) {
             self.indexar_cambio(&cambio, &cuerpo)?;
+            // Puede que el intento anterior haya caído antes de encolar las páginas.
+            self.encolar_actualizaciones_de_componentes(&cambio);
             return Ok(uso_vacio());
         }
 
@@ -129,8 +149,10 @@ impl Escriba {
         let (ediciones, ediciones_omitidas) = ediciones_material(&acta, conversacion.as_ref());
         let pruebas_omitidas = verificacion.pruebas.len().saturating_sub(pruebas_material.len());
         let mut acta_para_modelo = acta.clone();
+        // La lista cruda de archivos declarados se repite entera en `archivos`: no se le manda dos
+        // veces al modelo. `archivos_git` sí queda: es corta y vaciarla hacía que el modelo la
+        // leyera como «el acta no tiene archivos de git».
         acta_para_modelo.archivos_declarados.clear();
-        acta_para_modelo.archivos_git.clear();
         let archivos_para_modelo: Vec<_> = archivos
             .iter()
             .filter(|archivo| archivo.fuente != crate::modelo::FuenteArchivo::Declarado)
@@ -193,7 +215,33 @@ impl Escriba {
         self.biblioteca
             .guardar_cambio(&cambio, &redaccion.cuerpo, &self.proveedor.nombre())?;
         self.indexar_cambio(&cambio, &redaccion.cuerpo)?;
+        self.encolar_actualizaciones_de_componentes(&cambio);
         Ok(uso)
+    }
+
+    /// Encola la actualización de la página de cada componente del cambio que ya tiene una. Un
+    /// error aquí no hace fallar el acta: su cambio ya está guardado e indexado, y la página se
+    /// pondrá al día con el próximo cambio del componente.
+    fn encolar_actualizaciones_de_componentes(&self, cambio: &Cambio) {
+        for componente in &cambio.componentes {
+            let encolado = self
+                .biblioteca
+                .leer_componente(&cambio.proyecto, componente)
+                .and_then(|pagina| match pagina {
+                    Some(_) => self
+                        .indice
+                        .asegurar_trabajo(TipoTrabajo::ActualizarComponente, &cambio.proyecto, componente)
+                        .map(|_| ()),
+                    None => Ok(()),
+                });
+            if let Err(error) = encolado {
+                tracing::warn!(
+                    proyecto = %cambio.proyecto,
+                    %componente,
+                    "No se pudo encolar la actualización de la página del componente: {error:#}"
+                );
+            }
+        }
     }
 
     pub fn generar_ficha(&self, proyecto: &str) -> Result<Uso> {
@@ -284,18 +332,54 @@ impl Escriba {
             });
         match resultado {
             Ok((true, _)) => return Ok(true),
-            Ok((false, _)) => escribir_trabajo(trabajo.id, "marcar el trabajo como terminado", || {
-                self.indice.terminar_trabajo(trabajo.id, &uso_vacio())
-            })?,
+            Ok((false, _)) => {
+                escribir_trabajo(trabajo.id, "marcar el trabajo como terminado", || {
+                    self.indice.terminar_trabajo(trabajo.id, &uso_vacio())
+                })?;
+                // Un trabajo de la reconstrucción puede cerrar su fase: se encola lo que sigue.
+                // Si eso falla, el trabajo ya quedó terminado; lo reintentan el arranque del
+                // servidor y el barrido periódico (`avanzar_reconstrucciones`).
+                self.avanzar_tras(&trabajo);
+            }
             Err(error) => {
                 let indisponible = error.downcast_ref::<ErrorDisponibilidad>().is_some();
-                let texto = error_registrable(&error);
+                // El presupuesto agotado se reconoce en toda la cadena de causas, aunque alguna
+                // capa le haya agregado contexto, y se registra con el texto exacto de la
+                // constante: `reconstruccion::aprobar` reabre esos trabajos por igualdad.
+                let sin_presupuesto =
+                    error.chain().any(|causa| causa.to_string() == PRESUPUESTO_AGOTADO);
+                let texto = if sin_presupuesto {
+                    PRESUPUESTO_AGOTADO.to_owned()
+                } else {
+                    error_registrable(&error)
+                };
+                let fallo = Fallo {
+                    texto: &texto,
+                    indisponible,
+                    validacion: es_error_de_validacion(&error),
+                };
                 escribir_trabajo(trabajo.id, "registrar el fallo del trabajo", || {
-                    self.registrar_fallo(&trabajo, ahora, &texto, indisponible)
+                    self.registrar_fallo(&trabajo, ahora, &fallo)
                 })?;
+                // Un objetivo cuya respuesta no pasó la validación y quedó en error definitivo se
+                // omite: la fase puede cerrarse sin él. Cualquier otro error definitivo la detiene.
+                self.avanzar_tras(&trabajo);
             }
         }
         Ok(true)
+    }
+
+    /// Avanza la reconstrucción del proyecto después de un trabajo suyo, terminado o fallido. Un
+    /// error solo se anota: el trabajo ya quedó registrado.
+    fn avanzar_tras(&self, trabajo: &Trabajo) {
+        if es_reconstruccion(trabajo.tipo)
+            && let Err(error) = self.avanzar_reconstruccion(&trabajo.proyecto)
+        {
+            tracing::error!(
+                proyecto = %trabajo.proyecto,
+                "No se pudo avanzar la reconstrucción: {error:#}"
+            );
+        }
     }
 
     /// Lanza el hilo del trabajador: un turno cada 5 s. El bucle nunca termina por un error ni
@@ -321,9 +405,22 @@ impl Escriba {
     }
 
     fn ejecutar_trabajo(&self, trabajo: &Trabajo, ahora: DateTime<Utc>) -> Result<Uso> {
+        let presupuesto = if es_reconstruccion(trabajo.tipo) {
+            Some(self.presupuesto_aprobado(&trabajo.proyecto)?)
+        } else {
+            None
+        };
         let completar = |prompt: &str| {
             let fecha = ahora.max(Utc::now());
             ensure!(!self.tope_alcanzado(fecha, &[])?, TOPE_DIARIO_ALCANZADO);
+            // El uso cuenta desde la primera aprobación, con los intentos fallidos incluidos.
+            if let Some((desde, tokens)) = presupuesto {
+                let uso = self.indice.uso_reconstruccion(&trabajo.proyecto, desde)?;
+                ensure!(
+                    uso.tokens_entrada.saturating_add(uso.tokens_salida) < tokens,
+                    PRESUPUESTO_AGOTADO
+                );
+            }
             let respuesta = match self.completar_filtrado(prompt) {
                 Ok(respuesta) => respuesta,
                 Err(error) => {
@@ -346,7 +443,141 @@ impl Escriba {
                 self.procesar_acta_con(&trabajo.proyecto, &trabajo.objetivo, completar)
             }
             TipoTrabajo::Ficha => self.generar_ficha_con(&trabajo.proyecto, completar),
+            TipoTrabajo::ReconstruirLectura => {
+                let proyectos = self.proyectos_actuales()?;
+                let configuracion = Self::proyecto(&proyectos, &trabajo.proyecto)?;
+                self.leer_lote(configuracion, &trabajo.objetivo, completar)
+            }
+            // Cada prefijo de objetivo (`componente:`, `ficha`, `linea:`, `ideas:`,
+            // `decisiones:`) se despacha aquí a su función de armado.
+            TipoTrabajo::ReconstruirArmado => {
+                let proyectos = self.proyectos_actuales()?;
+                let configuracion = Self::proyecto(&proyectos, &trabajo.proyecto)?;
+                let objetivo = trabajo.objetivo.as_str();
+                match (objetivo, objetivo.split_once(':')) {
+                    ("ficha", _) => self.armar_ficha(configuracion, completar),
+                    (_, Some(("componente", componente))) => {
+                        self.armar_componente(configuracion, componente, completar)
+                    }
+                    (_, Some(("linea", _))) => self.armar_linea(configuracion, objetivo, completar),
+                    (_, Some(("ideas", _))) => self.armar_ideas(configuracion, objetivo, completar),
+                    (_, Some(("decisiones", _))) => {
+                        self.armar_decisiones(configuracion, objetivo, completar)
+                    }
+                    _ => bail!("objetivo de armado desconocido: {objetivo}"),
+                }
+            }
+            // Va con las actas: no entra en `es_reconstruccion`, así que no cuenta para el
+            // presupuesto de la reconstrucción ni espera detrás de ella.
+            TipoTrabajo::ActualizarComponente => {
+                let proyectos = self.proyectos_actuales()?;
+                let configuracion = Self::proyecto(&proyectos, &trabajo.proyecto)?;
+                self.actualizar_componente(configuracion, &trabajo.objetivo, completar)
+            }
         }
+    }
+
+    /// Desde cuándo cuenta y cuántos tokens tiene la reconstrucción aprobada del proyecto.
+    fn presupuesto_aprobado(&self, slug: &str) -> Result<(DateTime<Utc>, u64)> {
+        match reconstruccion::cargar_plan(&self.datos, slug)? {
+            Some(reconstruccion::Plan {
+                aprobado: Some(desde),
+                aprobado_tokens: Some(tokens),
+                ..
+            }) => Ok((desde, tokens)),
+            _ => bail!("La reconstrucción de {slug} no está aprobada."),
+        }
+    }
+
+    fn avanzar_reconstruccion(&self, slug: &str) -> Result<usize> {
+        let proyectos = self.proyectos_actuales()?;
+        let configuracion = Self::proyecto(&proyectos, slug)?;
+        reconstruccion::avanzar(&self.indice, configuracion, &self.datos)
+    }
+
+    /// Borra el plan, los hechos, los manifiestos y lo escrito por una reconstrucción terminada,
+    /// para poder estimarla de nuevo sin duplicados. Conserva las actas, las conversaciones, los
+    /// cambios que no son `reconstruido` y las ideas y decisiones que el usuario ya revisó
+    /// (`revisada`). La ficha se borra solo si la corrida anterior la escribió.
+    pub fn rehacer_reconstruccion(&self, proyecto: &ProyectoConfig) -> Result<Rehecho> {
+        let slug = &proyecto.slug;
+        let Some(plan) = reconstruccion::cargar_plan(&self.datos, slug)? else {
+            bail!("No hay una reconstrucción de {slug} para rehacer.");
+        };
+        ensure!(
+            plan.terminado.is_some(),
+            "La reconstrucción de {slug} no terminó; no se rehace."
+        );
+        ensure!(
+            !self.indice.trabajo_de_reconstruccion_en_curso(slug)?,
+            "Hay un trabajo de reconstrucción de {slug} en curso; espera a que termine."
+        );
+        let autor = "reconstrucción";
+        let mut rehecho = Rehecho::default();
+        for (cambio, _) in self.biblioteca.listar_cambios(slug)? {
+            if cambio.origen == Origen::Reconstruido {
+                self.biblioteca.borrar_cambio(slug, &cambio.id, autor)?;
+                self.indice.borrar_documento(&cambio.id)?;
+                rehecho.cambios += 1;
+            }
+        }
+        for (idea, _) in self.biblioteca.listar_ideas(slug)? {
+            if idea.origen == Origen::Reconstruido && !idea.revisada {
+                self.biblioteca.borrar_idea(slug, &idea.id, autor)?;
+                self.indice.borrar_documento(&idea.id)?;
+                rehecho.ideas += 1;
+            }
+        }
+        for (decision, _) in self.biblioteca.listar_decisiones(slug)? {
+            if decision.origen == Origen::Reconstruido && !decision.revisada {
+                self.biblioteca.borrar_decision(slug, &decision.id, autor)?;
+                self.indice.borrar_documento(&decision.id)?;
+                rehecho.decisiones += 1;
+            }
+        }
+        for (pagina, _) in self.biblioteca.listar_componentes(slug)? {
+            if pagina.origen == Origen::Reconstruido {
+                self.biblioteca
+                    .borrar_componente(slug, &pagina.componente, autor)?;
+                self.indice
+                    .borrar_documento(&format!("COMP:{slug}:{}", pagina.componente))?;
+                rehecho.componentes += 1;
+            }
+        }
+        let ficha_escrita = reconstruccion::leer_manifiesto(&self.datos, slug, "ficha")?
+            .is_some_and(|manifiesto| !manifiesto.escritos.is_empty());
+        if ficha_escrita {
+            self.biblioteca.borrar_ficha(slug, autor)?;
+            self.indice.borrar_documento(&format!("FICHA:{slug}"))?;
+            rehecho.ficha = true;
+        }
+        let carpeta = reconstruccion::carpeta(&self.datos, slug);
+        std::fs::remove_dir_all(&carpeta)
+            .with_context(|| format!("borrar la carpeta de la reconstrucción {}", carpeta.display()))?;
+        self.indice.borrar_trabajos_de_reconstruccion(slug)?;
+        Ok(rehecho)
+    }
+
+    /// Llama a `reconstruccion::avanzar` para cada proyecto configurado y devuelve cuántos
+    /// trabajos encoló. Repara un plan que quedó sin trabajo vivo: el servidor se detuvo entre
+    /// terminar un trabajo y avanzar, `avanzar` falló o el último trabajo de una fase se quedó sin
+    /// reintentos. Los planes sin aprobar o terminados no encolan nada. Un proyecto que falla se
+    /// anota y no detiene a los demás.
+    pub fn avanzar_reconstrucciones(&self) -> Result<usize> {
+        let mut encolados = 0;
+        for proyecto in self.proyectos_actuales()? {
+            match reconstruccion::avanzar(&self.indice, &proyecto, &self.datos) {
+                Ok(cantidad) => encolados += cantidad,
+                Err(error) => tracing::error!(
+                    proyecto = %proyecto.slug,
+                    "No se pudo avanzar la reconstrucción: {error:#}"
+                ),
+            }
+        }
+        if encolados > 0 {
+            tracing::info!(encolados, "Se encolaron trabajos de reconstrucción sin trabajo vivo");
+        }
+        Ok(encolados)
     }
 
     fn tope_alcanzado(
@@ -393,10 +624,13 @@ impl Escriba {
         // El vigilante deja las copias en `biblioteca/<slug>/conversaciones/<herramienta>/`: una
         // carpeta por proyecto, no una sola para todos.
         let dir = self.biblioteca.raiz().join(&acta.proyecto).join("conversaciones");
-        let lectores: &[&str] = match (acta.sesion.is_some(), acta.agente.herramienta.as_str()) {
-            (false, "codex") => &["codex"],
-            (false, "claude_code") => &["claude_code"],
-            _ => &["claude_code", "codex"],
+        // Sin sesión, una herramienta conocida busca solo entre sus propias copias: ligar el acta a
+        // la conversación de otra herramienta sería adivinar la autoría. Una herramienta
+        // desconocida, o un acta con sesión (la sesión ya identifica la copia), busca en todas.
+        let herramienta = acta.agente.herramienta.as_str();
+        let lectores: &[&str] = match acta.sesion {
+            None if conversaciones::HERRAMIENTAS.contains(&herramienta) => std::slice::from_ref(&herramienta),
+            _ => &conversaciones::HERRAMIENTAS,
         };
         let mut copias = Vec::new();
         for herramienta in lectores {
@@ -467,7 +701,7 @@ impl Escriba {
 
     /// Indexa un cambio ya guardado y registra sus archivos. Las dos operaciones son upserts:
     /// repetirlas no duplica nada.
-    fn indexar_cambio(&self, cambio: &Cambio, cuerpo: &str) -> Result<()> {
+    pub(crate) fn indexar_cambio(&self, cambio: &Cambio, cuerpo: &str) -> Result<()> {
         self.indice.indexar(&doc_de_cambio(cambio, cuerpo))?;
         self.indice.registrar_archivos(
             &cambio.id,
@@ -482,24 +716,39 @@ impl Escriba {
         self.proveedor.completar(&instrucciones)
     }
 
-    fn registrar_fallo(
-        &self,
-        trabajo: &Trabajo,
-        ahora: DateTime<Utc>,
-        error: &str,
-        indisponible: bool,
-    ) -> Result<()> {
+    fn registrar_fallo(&self, trabajo: &Trabajo, ahora: DateTime<Utc>, fallo: &Fallo) -> Result<()> {
+        let error = fallo.texto;
+        // Sin presupuesto, reintentar no sirve: el trabajo queda en error hasta que
+        // `reconstruccion::aprobar` lo reabra con más tokens.
+        if error == PRESUPUESTO_AGOTADO {
+            return self.indice.fallar_trabajo(trabajo.id, PRESUPUESTO_AGOTADO, None);
+        }
         // Este es el fallo número `intentos + 1`. Los fallos 1 a 5 programan un reintento con la
         // espera correspondiente; el sexto no tiene espera y deja el trabajo en error.
         // La espera corre desde el momento real del fallo: un proveedor lento no debe consumirla.
         let ahora = ahora.max(Utc::now());
-        if indisponible {
+        if fallo.indisponible {
             return self.indice.diferir_trabajo_disponibilidad(
                 trabajo.id, error, ahora, ahora + Duration::minutes(ESPERA_DISPONIBILIDAD_MINUTOS),
             );
         }
-        let proximo = ESPERAS_REINTENTO_MINUTOS.get(trabajo.intentos as usize)
-            .map(|&minutos| ahora + Duration::minutes(minutos));
+        // En la reconstrucción, una respuesta que no pasa la validación suele volver a fallar
+        // igual: se reintenta una sola vez, con la primera espera. Si el fallo anterior del
+        // trabajo también fue de validación, queda en error definitivo (como mucho cuatro
+        // llamadas por objetivo).
+        let validacion = fallo.validacion && es_reconstruccion(trabajo.tipo);
+        if validacion
+            && self
+                .indice
+                .error_de_trabajo(trabajo.id)?
+                .is_some_and(|anterior| anterior.contains(FALLO_VALIDACION))
+        {
+            return self.indice.fallar_trabajo(trabajo.id, error, None);
+        }
+        let proximo = ESPERAS_REINTENTO_MINUTOS
+            .get(trabajo.intentos as usize)
+            .map(|&minutos| if validacion { ESPERAS_REINTENTO_MINUTOS[0] } else { minutos })
+            .map(|minutos| ahora + Duration::minutes(minutos));
         self.indice.fallar_trabajo(trabajo.id, error, proximo)
     }
 
@@ -535,8 +784,49 @@ impl Escriba {
     }
 }
 
-/// Pide y valida una respuesta, con una corrección que incluye el primer error de validación.
-fn completar_validado<T>(
+/// Lo que `registrar_fallo` necesita saber de un fallo.
+struct Fallo<'a> {
+    /// El error tal como se guarda en el trabajo.
+    texto: &'a str,
+    /// El proveedor no estaba disponible: se espera sin gastar un intento.
+    indisponible: bool,
+    /// La respuesta no pasó la validación tras la corrección (`ErrorValidacion`).
+    validacion: bool,
+}
+
+/// Inicio del texto de `ErrorValidacion`. Se busca en el error guardado de un trabajo para saber
+/// si su fallo fue de validación: el escriba, para decidir si el fallo anterior también lo fue, y
+/// la reconstrucción, para omitir solo los objetivos cuya respuesta no pasó la validación.
+pub const FALLO_VALIDACION: &str = "la respuesta no pasó la validación tras dos intentos";
+
+/// Caracteres de la respuesta anterior que entran en el prompt de corrección.
+pub const LIMITE_RESPUESTA_CORRECCION: usize = 6_000;
+
+/// La respuesta del modelo no pasó la validación ni con la corrección. Se reconoce en la cadena de
+/// causas con `es_error_de_validacion`.
+#[derive(Debug)]
+pub struct ErrorValidacion {
+    /// El error de validación de la segunda respuesta.
+    pub detalle: String,
+}
+
+impl fmt::Display for ErrorValidacion {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{FALLO_VALIDACION}: {}", self.detalle)
+    }
+}
+
+impl std::error::Error for ErrorValidacion {}
+
+/// Si `error`, o alguna de sus causas, es un `ErrorValidacion`.
+pub fn es_error_de_validacion(error: &anyhow::Error) -> bool {
+    error.chain().any(|causa| causa.is::<ErrorValidacion>())
+}
+
+/// Pide y valida una respuesta. Si la primera no pasa, pide una corrección que le muestra al
+/// modelo su respuesta anterior y el error; si la segunda tampoco pasa, devuelve un
+/// `ErrorValidacion`.
+pub(crate) fn completar_validado<T>(
     instrucciones: &str,
     cierre: &str,
     mut completar: impl FnMut(&str) -> Result<Respuesta>,
@@ -550,15 +840,40 @@ fn completar_validado<T>(
         match validar(&respuesta.texto) {
             Ok(valor) => return Ok((valor, uso_acumulado)),
             Err(error) if intento == 0 => {
-                prompt.push_str("\n\nLa respuesta anterior no pasó la validación: ");
-                prompt.push_str(&format!("{error:#}"));
-                prompt.push_str(". ");
-                prompt.push_str(cierre);
+                prompt.push_str(&texto_de_correccion(&respuesta.texto, &error, cierre));
             }
-            Err(error) => bail!("la respuesta no pasó la validación tras dos intentos: {error:#}"),
+            Err(error) => {
+                return Err(ErrorValidacion {
+                    detalle: format!("{error:#}"),
+                }
+                .into());
+            }
         }
     }
     unreachable!("se realizan como máximo dos intentos de redacción")
+}
+
+/// Lo que se agrega al prompt para pedir la corrección: la respuesta anterior (filtrada y
+/// recortada a `LIMITE_RESPUESTA_CORRECCION` caracteres), el error de validación y el cierre.
+/// Sin la respuesta anterior el modelo no ve qué hizo mal: cada llamada empieza de cero.
+fn texto_de_correccion(anterior: &str, error: &anyhow::Error, cierre: &str) -> String {
+    let anterior = Filtro::nuevo().filtrar(anterior).texto;
+    let largo = anterior.chars().count();
+    let mut texto = String::from("\n\nTu respuesta anterior fue:\n");
+    if largo > LIMITE_RESPUESTA_CORRECCION {
+        texto.extend(anterior.chars().take(LIMITE_RESPUESTA_CORRECCION));
+        let _ = write!(
+            texto,
+            "\n[respuesta recortada: se muestran sus primeros {LIMITE_RESPUESTA_CORRECCION} de {largo} caracteres]"
+        );
+    } else {
+        texto.push_str(&anterior);
+    }
+    let _ = write!(
+        texto,
+        "\n\nLa respuesta anterior no pasó la validación: {error:#}. {cierre}"
+    );
+    texto
 }
 
 fn error_registrable(error: &anyhow::Error) -> String {
@@ -610,12 +925,16 @@ fn rutas_documento(proyecto: &ProyectoConfig, especificado: &str) -> Vec<PathBuf
         .collect()
 }
 
-fn uso_vacio() -> Uso {
+pub(crate) fn uso_vacio() -> Uso {
     Uso {
         tokens_entrada: 0,
         tokens_salida: 0,
         costo_usd: None,
     }
+}
+
+fn es_reconstruccion(tipo: TipoTrabajo) -> bool {
+    matches!(tipo, TipoTrabajo::ReconstruirLectura | TipoTrabajo::ReconstruirArmado)
 }
 
 fn sumar_uso(total: &mut Uso, uso: &Uso) {

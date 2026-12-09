@@ -12,7 +12,7 @@ use crate::servicio::herramientas::Estado;
 
 use super::comun::{
     en_bloqueante, error_interno, no_encontrado, pagina_error, proyecto_registrado, renderizar,
-    segmento_valido,
+    segmento_url, segmento_valido,
 };
 use super::entrada::id_documento_para_ruta;
 
@@ -149,7 +149,24 @@ fn resultado_vista(resultado: Resultado, numero: usize, proyectos: &[ProyectoOpc
                 resultado.proyecto,
                 id_documento_para_ruta(&resultado.id)
             ),
-            TipoDoc::Acta | TipoDoc::Cambio => {
+            TipoDoc::Idea if segmento_valido(&resultado.id) => {
+                format!("/p/{}/idea/{}", resultado.proyecto, resultado.id)
+            }
+            // Las decisiones comparten una página; cada una tiene su ancla.
+            TipoDoc::Decision if segmento_valido(&resultado.id) => {
+                format!("/p/{}/decisiones#{}", resultado.proyecto, resultado.id)
+            }
+            // El id de un componente es `COMP:<proyecto>:<componente>`.
+            TipoDoc::Componente => match resultado
+                .id
+                .strip_prefix(&format!("COMP:{}:", resultado.proyecto))
+            {
+                Some(componente) if !componente.is_empty() => {
+                    format!("/p/{}/componente/{}", resultado.proyecto, segmento_url(componente))
+                }
+                _ => format!("#resultado-{numero}"),
+            },
+            TipoDoc::Acta | TipoDoc::Cambio | TipoDoc::Idea | TipoDoc::Decision => {
                 format!("#resultado-{numero}")
             }
         }
@@ -173,5 +190,8 @@ fn tipo_texto(tipo: TipoDoc) -> &'static str {
         TipoDoc::Ficha => "Ficha",
         TipoDoc::Conversacion => "Conversación",
         TipoDoc::DocProyecto => "Documento de proyecto",
+        TipoDoc::Idea => "Idea",
+        TipoDoc::Decision => "Decisión",
+        TipoDoc::Componente => "Componente",
     }
 }

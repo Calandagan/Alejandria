@@ -1,0 +1,23 @@
+{% extends "base.html" %}
+{% block contenido %}
+  <p><a href="/p/{{ slug }}">Volver al proyecto</a></p>
+  <h1>Ideas de {{ nombre }}</h1>
+  <p>Las ideas del proyecto, agrupadas por lo que se sabe de su suerte. Entra en una idea para cambiar su estado o marcarla como revisada.</p>
+  {% for grupo in grupos %}
+    <section aria-labelledby="estado-{{ grupo.clave }}">
+      <h2 id="estado-{{ grupo.clave }}">{{ grupo.etiqueta }} ({{ grupo.ideas.len() }})</h2>
+      {% if grupo.ideas.is_empty() %}
+        <p>Ninguna idea en este estado.</p>
+      {% else %}
+        <ul>
+          {% for idea in grupo.ideas %}
+            <li>
+              <a href="/p/{{ slug }}/idea/{{ idea.id }}">{{ idea.titulo }}</a>
+              · {{ idea.id }} · <span class="estado">{{ idea.revision }}</span>
+            </li>
+          {% endfor %}
+        </ul>
+      {% endif %}
+    </section>
+  {% endfor %}
+{% endblock %}

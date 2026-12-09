@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -18,7 +18,8 @@ use alejandria::escriba::proveedor::{
 use alejandria::escriba::{Escriba, clasificar_prueba, instrucciones, validar_redaccion};
 use alejandria::indice::{DocIndexado, Indice, TipoDoc, TipoTrabajo, Uso};
 use alejandria::modelo::{
-    Acta, Agente, EstadoIntegracion, FuenteArchivo, ResultadoPrueba, Ubicacion,
+    Acta, Agente, Cambio, EstadoIntegracion, FuenteArchivo, Origen, PaginaComponente,
+    ResultadoPrueba, Ubicacion, Verificacion,
 };
 use alejandria::proyectos::{ProyectoConfig, UbicacionConfig, normalizar};
 use alejandria::secretos::{Exclusiones, Filtro};
@@ -28,6 +29,16 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 
 const PROYECTO: &str = "piloto";
+
+/// Serializa las pruebas que lanzan `powershell` o `cmd`: con varias a la vez, la máquina se carga
+/// y sus límites de 2 a 15 s vencen por la espera, no por el proveedor.
+static PROCESOS: Mutex<()> = Mutex::new(());
+
+/// Toma el turno de las pruebas con procesos. Una prueba que falló con el guard tomado no
+/// envenena a las demás.
+fn turno_de_procesos() -> MutexGuard<'static, ()> {
+    PROCESOS.lock().unwrap_or_else(|error| error.into_inner())
+}
 
 struct Entorno {
     temporal: TempDir,
@@ -58,6 +69,7 @@ struct Opciones {
     git: bool,
     carpeta_del_acta: fn(&str) -> String,
     archivos_declarados: Vec<String>,
+    archivos_git: Vec<String>,
     copias: Box<dyn FnOnce(&Contexto) -> Vec<Conversacion>>,
 }
 
@@ -73,6 +85,7 @@ impl Opciones {
             git: false,
             carpeta_del_acta: |carpeta| carpeta.to_owned(),
             archivos_declarados: vec!["apps/panel-pc/a.py".into()],
+            archivos_git: Vec::new(),
             copias: Box::new(|_| Vec::new()),
         }
     }
@@ -211,7 +224,7 @@ fn entorno_con(
                 commit: None,
                 integracion: EstadoIntegracion::SoloEnCopiaDeTrabajo,
             },
-            archivos_git: Vec::new(),
+            archivos_git: opciones.archivos_git.clone(),
             archivos_sin_commit: 0,
             secretos_eliminados: 0,
         })
@@ -239,6 +252,7 @@ fn entorno_con(
         documentos_ficha,
         exclusiones: Vec::new(),
         componentes: vec!["motor".into(), "interfaz".into()],
+        reconstruccion: Default::default(),
     };
 
     // El vigilante guarda las copias en `biblioteca/<slug>/conversaciones/<herramienta>/`.
@@ -277,6 +291,7 @@ fn entorno_con(
         proveedor: proveedor.clone(),
         tope_tokens_diario: opciones.tope_tokens_diario,
         exclusiones: Exclusiones::desde(&[], temporal.path()).unwrap(),
+        datos: temporal.path().to_path_buf(),
     };
 
     Entorno {
@@ -477,6 +492,56 @@ fn sin_sesion_codex_ignora_una_copia_activa_de_claude() {
         Some("conv:codex:s#m3")
     );
     assert!(!cambio.conversacion_no_identificada);
+}
+
+#[test]
+fn sin_sesion_un_acta_de_opencode_o_antigravity_solo_se_liga_a_sus_copias() {
+    for herramienta in ["opencode", "antigravity"] {
+        // Con una copia propia y una de Claude Code que coinciden en carpeta y tiempo, se liga a la
+        // propia.
+        let mut opciones = Opciones::nuevas();
+        opciones.herramienta_acta = herramienta.into();
+        opciones.cliente_mcp = herramienta.into();
+        let opciones = opciones.con_copias(move |contexto| {
+            let mut claude = conversacion_base(contexto);
+            claude.herramienta = "claude_code".into();
+            let mut propia = conversacion_base(contexto);
+            propia.herramienta = herramienta.into();
+            propia.sesion = "propia".into();
+            vec![claude, propia]
+        });
+        let entorno = entorno_con(opciones, |acta, _| vec![Ok(respuesta_acta(acta))]);
+
+        entorno.escriba.procesar_acta(PROYECTO, &entorno.acta.id).unwrap();
+
+        let (cambio, _) = entorno.biblioteca.leer_cambio(PROYECTO, &id_cambio(&entorno.acta)).unwrap();
+        assert_eq!(cambio.agente.herramienta, herramienta);
+        assert_eq!(
+            cambio.verificacion.pruebas.first().map(|prueba| prueba.evidencia.clone()),
+            Some(format!("conv:{herramienta}:propia#m3"))
+        );
+        assert!(!cambio.conversacion_no_identificada, "{herramienta}");
+
+        // Sin copia propia queda sin conversación: nunca toma la de Claude Code.
+        let mut opciones = Opciones::nuevas();
+        opciones.herramienta_acta = herramienta.into();
+        opciones.cliente_mcp = herramienta.into();
+        let opciones = opciones.con_copias(|contexto| {
+            let mut claude = conversacion_base(contexto);
+            claude.herramienta = "claude_code".into();
+            vec![claude]
+        });
+        let entorno = entorno_con(opciones, |acta, _| vec![Ok(respuesta_acta(acta))]);
+
+        entorno.escriba.procesar_acta(PROYECTO, &entorno.acta.id).unwrap();
+
+        let (cambio, _) = entorno.biblioteca.leer_cambio(PROYECTO, &id_cambio(&entorno.acta)).unwrap();
+        assert_eq!(cambio.agente.herramienta, herramienta);
+        assert!(cambio.verificacion.pruebas.is_empty(), "{herramienta}: {:?}", cambio.verificacion);
+        assert!(!cambio.conversacion_no_identificada, "{herramienta}");
+        let material = material_enviado(&entorno, 0);
+        assert_eq!(material["mensajes_recientes"], "", "{herramienta}");
+    }
 }
 
 #[test]
@@ -1270,6 +1335,7 @@ fn proveedor_de(programa: &str, argumentos: &[&str], carpeta: &Path, limite_seg:
 
 #[test]
 fn comando_eco() {
+    let _turno = turno_de_procesos();
     let temporal = TempDir::new().unwrap();
     let proveedor = proveedor_de("cmd", &["/C", "more"], temporal.path(), 5);
 
@@ -1279,6 +1345,7 @@ fn comando_eco() {
 
 #[test]
 fn comando_crea_la_carpeta_de_trabajo_antes_de_ejecutar() {
+    let _turno = turno_de_procesos();
     let temporal = TempDir::new().unwrap();
     let carpeta = temporal.path().join("escriba/trabajo nuevo");
     let proveedor = proveedor_de("cmd", &["/C", "more"], &carpeta, 5);
@@ -1347,6 +1414,7 @@ fn marca_unica(etiqueta: &str) -> String {
 
 #[test]
 fn comando_colgado() {
+    let _turno = turno_de_procesos();
     let temporal = TempDir::new().unwrap();
     let proveedor = proveedor_de(
         "powershell",
@@ -1365,6 +1433,7 @@ fn comando_colgado() {
 
 #[test]
 fn comando_colgado_con_nieto() {
+    let _turno = turno_de_procesos();
     let temporal = TempDir::new().unwrap();
     let marca = marca_unica("nieto");
     let guion = format!(
@@ -1382,6 +1451,7 @@ fn comando_colgado_con_nieto() {
 
 #[test]
 fn comando_colgado_con_nieto_huerfano() {
+    let _turno = turno_de_procesos();
     // El intermedio (`cmd`) termina enseguida y deja al nieto sin padre vivo: `taskkill /T` ya no
     // puede encontrarlo desde el proceso raíz. El Job Object sí.
     let temporal = TempDir::new().unwrap();
@@ -1401,6 +1471,7 @@ fn comando_colgado_con_nieto_huerfano() {
 
 #[test]
 fn un_nieto_que_conserva_los_pipes_no_cuelga_al_proveedor() {
+    let _turno = turno_de_procesos();
     // `cmd` termina enseguida, pero `ping` hereda su stdout y sigue vivo ~20 s. El proveedor debe
     // devolver el control sin esperar a que el pipe se cierre por sí solo.
     let temporal = TempDir::new().unwrap();
@@ -1418,6 +1489,7 @@ fn un_nieto_que_conserva_los_pipes_no_cuelga_al_proveedor() {
 
 #[test]
 fn la_salida_del_proveedor_tiene_tope_de_8_mib() {
+    let _turno = turno_de_procesos();
     let temporal = TempDir::new().unwrap();
     // 9 MiB de `x` en stdout.
     let proveedor = proveedor_de(
@@ -1438,6 +1510,7 @@ fn la_salida_del_proveedor_tiene_tope_de_8_mib() {
 
 #[test]
 fn el_error_del_proveedor_tiene_tope_de_1_mib_y_lo_indica() {
+    let _turno = turno_de_procesos();
     let temporal = TempDir::new().unwrap();
     // Unos 1,5 MiB en stderr y un código de salida distinto de cero.
     let proveedor = proveedor_de(
@@ -1553,6 +1626,7 @@ fn un_error_de_validacion_con_timeout_se_agota_en_el_sexto_fallo() {
 
 #[test]
 fn un_429_en_stderr_reintenta_cada_hora_sin_agotarse() {
+    let _turno = turno_de_procesos();
     let mut entorno = entorno("", false, false, 1000, |_, _| Vec::new());
     entorno.escriba.proveedor = Arc::new(proveedor_de(
         "powershell",
@@ -1616,6 +1690,40 @@ fn el_prompt_no_repite_la_lista_cruda_de_archivos_declarados() {
     let prompt = &entorno.proveedor.recibido()[0];
     assert!(!prompt.contains("ruta-masiva-0000.rs"));
     assert!(!prompt.contains("ruta-masiva-0999.rs"));
+}
+
+/// El JSON de material que el prompt manda después de la instrucción.
+fn material_del_prompt(prompt: &str) -> Value {
+    let material = prompt
+        .split_once("Material de la acta:\n")
+        .expect("falta el material de la acta")
+        .1;
+    serde_json::from_str(material).unwrap()
+}
+
+#[test]
+fn el_prompt_conserva_los_archivos_git_del_acta() {
+    let mut opciones = Opciones::nuevas();
+    opciones.archivos_git = vec!["apps/panel-pc/a.py".into()];
+    let entorno = entorno_con(opciones, |acta, _| {
+        vec![Ok(json!({
+            "titulo": "Cambio",
+            "cuerpo": format!("Se tocó apps/panel-pc/a.py [fuente: acta:{}].", acta.id),
+            "componentes": []
+        })
+        .to_string())]
+    });
+    entorno.escriba.procesar_acta(PROYECTO, &entorno.acta.id).unwrap();
+
+    let material = material_del_prompt(&entorno.proveedor.recibido()[0]);
+    // La lista cruda de declarados no va, pero la de git sí: vaciarla se leía como «no hay».
+    assert_eq!(material["acta"]["archivos_declarados"], json!([]));
+    assert_eq!(material["acta"]["archivos_git"], json!(["apps/panel-pc/a.py"]));
+    let archivos = material["archivos"].as_array().unwrap();
+    assert!(
+        archivos.iter().any(|archivo| archivo["ruta"] == "apps/panel-pc/a.py"),
+        "{archivos:#?}"
+    );
 }
 
 /// Proveedor que falla con una causa larga que contiene un secreto.
@@ -1946,8 +2054,10 @@ fn la_ficha_se_reintenta_con_el_error_de_validacion() {
 
     let recibido = entorno.proveedor.recibido();
     assert_eq!(recibido.len(), 2);
-    assert!(recibido[1].contains("no pasó la validación"));
-    assert!(recibido[1].contains("doc:inventado.md"));
+    // La corrección repite la respuesta anterior y, después, el error que nombra la cita inválida.
+    let (anterior, error) = recibido[1].rsplit_once("no pasó la validación").expect("falta el error");
+    assert!(anterior.contains(&ficha_valida("doc:inventado.md")), "{}", recibido[1]);
+    assert!(error.contains("doc:inventado.md"), "{}", recibido[1]);
     // El uso de los dos intentos se suma.
     assert_eq!(uso.tokens_entrada, 20);
     assert!(entorno.biblioteca.leer_ficha(PROYECTO).unwrap().is_some());
@@ -1965,7 +2075,8 @@ fn la_ficha_demasiado_larga_se_reintenta_con_el_error_de_largo() {
 
     let recibido = entorno.proveedor.recibido();
     assert_eq!(recibido.len(), 2);
-    assert!(recibido[1].contains("supera el máximo de 4000"), "el reintento debe decir el máximo");
+    let (_, error) = recibido[1].rsplit_once("no pasó la validación").expect("falta el error");
+    assert!(error.contains("supera el máximo de 4000"), "el reintento debe decir el máximo");
 }
 
 #[test]
@@ -2122,7 +2233,9 @@ fn las_fichas_rechazan_bloques_cercados_y_solo_quitan_un_envoltorio_real() {
 
     let recibido = entorno.proveedor.recibido();
     assert_eq!(recibido.len(), 2);
-    assert!(recibido[1].contains("bloque de código"), "{}", recibido[1]);
+    // Se mira el error: la instrucción de la ficha también dice «bloque de código».
+    let (_, error) = recibido[1].rsplit_once("no pasó la validación").expect("falta el error");
+    assert!(error.contains("bloque de código"), "{}", recibido[1]);
     assert!(!entorno.biblioteca.leer_ficha(PROYECTO).unwrap().unwrap().contains("```"));
 }
 
@@ -2274,27 +2387,32 @@ fn comprobar_espera_r9(stderr: &str, resultado_claude: Option<&str>, minutos: i6
 
 #[test]
 fn r9_un_marco_de_pila_no_es_un_error_http() {
+    let _turno = turno_de_procesos();
     comprobar_espera_r9("at foo (cli.js:429:12)", None, 1);
 }
 
 #[test]
 fn r9_el_limite_de_cinco_horas_usa_la_espera_de_disponibilidad() {
+    let _turno = turno_de_procesos();
     comprobar_espera_r9("5-hour limit reached", None, 60);
 }
 
 #[test]
 fn r9_un_timeout_de_solicitud_usa_la_espera_de_disponibilidad() {
+    let _turno = turno_de_procesos();
     comprobar_espera_r9("Request timed out", None, 60);
 }
 
 #[test]
 fn r9_claude_con_salida_no_cero_y_senal_espera_y_registra_el_uso() {
+    let _turno = turno_de_procesos();
     comprobar_espera_r9("", Some("Weekly limit reached"), 60);
     comprobar_espera_r9("status: 529", Some("fallo de Claude"), 60);
 }
 
 #[test]
 fn r9_claude_con_salida_no_cero_sin_senal_usa_la_espera_normal() {
+    let _turno = turno_de_procesos();
     comprobar_espera_r9("DNS", Some("fallo de Claude"), 1);
 }
 
@@ -2339,4 +2457,345 @@ fn estado_resumen(entorno: &Entorno) -> Estado {
         filtro,
         exclusiones: Exclusiones::desde(&[], entorno.temporal.path()).unwrap(),
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Páginas de componentes al día después de cada acta
+// ---------------------------------------------------------------------------------------------
+
+/// Referencia que la página de partida ya cita: no es del acta ni de ningún cambio nuevo.
+const REFERENCIA_VIEJA: &str = "conv:codex:vieja#m1";
+
+/// Guarda la página reconstruida de `componente` con la fecha de actualización y los cambios ya
+/// incorporados dados, y devuelve lo que quedó en la biblioteca.
+fn guardar_pagina_componente(
+    entorno: &Entorno,
+    componente: &str,
+    actualizada: DateTime<Utc>,
+    incorporados: &[&str],
+) -> (PaginaComponente, String) {
+    let pagina = PaginaComponente {
+        proyecto: PROYECTO.into(),
+        componente: componente.into(),
+        actualizada,
+        origen: Origen::Reconstruido,
+        fuentes: vec![REFERENCIA_VIEJA.into()],
+        incorporados: incorporados.iter().map(|id| (*id).to_owned()).collect(),
+    };
+    let cuerpo = format!(
+        "## Qué es\n\nEl componente {componente} decide los turnos [fuente: {REFERENCIA_VIEJA}].\n\n\
+         ## Estado actual\n\nFunciona [fuente: {REFERENCIA_VIEJA}].\n\n\
+         ## Historia\n\n- Primera versión [fuente: {REFERENCIA_VIEJA}].\n"
+    );
+    entorno.biblioteca.guardar_componente(&pagina, &cuerpo, "prueba").unwrap();
+    entorno.biblioteca.leer_componente(PROYECTO, componente).unwrap().unwrap()
+}
+
+/// La página de `motor` puesta al día: conserva lo viejo y cita el cambio nuevo.
+fn pagina_con_el_cambio(id_cambio: &str) -> String {
+    format!(
+        "## Qué es\n\nEl componente motor decide los turnos [fuente: {REFERENCIA_VIEJA}].\n\n\
+         ## Estado actual\n\nSe actualizó el módulo [fuente: {id_cambio}].\n\n\
+         ## Historia\n\n- Primera versión [fuente: {REFERENCIA_VIEJA}].\n\
+         - 2026-12-05: actualización del módulo [fuente: {id_cambio}]."
+    )
+}
+
+#[test]
+fn cambio_de_acta_encola_actualizacion_de_componente_con_pagina() {
+    let entorno = entorno("", false, false, 1000, |acta, _| {
+        vec![Ok(json!({
+            "titulo": "Actualización del módulo",
+            "cuerpo": format!("Se actualizó el módulo [fuente: acta:{}].", acta.id),
+            "componentes": ["motor", "interfaz"]
+        })
+        .to_string())]
+    });
+    // `motor` ya tiene página; `interfaz` no.
+    guardar_pagina_componente(&entorno, "motor", entorno.acta.fecha - Duracion::days(4), &[]);
+
+    entorno.escriba.procesar_acta(PROYECTO, &entorno.acta.id).unwrap();
+
+    let indice = &entorno.escriba.indice;
+    let trabajo = indice.tomar_trabajo(Utc::now()).unwrap().expect("debe quedar un trabajo");
+    assert_eq!(trabajo.tipo, TipoTrabajo::ActualizarComponente);
+    assert_eq!((trabajo.proyecto.as_str(), trabajo.objetivo.as_str()), (PROYECTO, "motor"));
+    assert!(
+        indice.tomar_trabajo(Utc::now()).unwrap().is_none(),
+        "el componente sin página no se encola"
+    );
+}
+
+#[test]
+fn actualizar_componente_cita_el_cambio() {
+    let entorno = entorno("", false, false, 1000, |acta, _| {
+        vec![Ok(respuesta_acta(acta)), Ok(pagina_con_el_cambio(&id_cambio(acta)))]
+    });
+    let (antes, _) =
+        guardar_pagina_componente(&entorno, "motor", entorno.acta.fecha - Duracion::days(4), &[]);
+    entorno.escriba.procesar_acta(PROYECTO, &entorno.acta.id).unwrap();
+
+    assert!(entorno.escriba.procesar_siguiente(Utc::now()).unwrap());
+
+    let cambio = id_cambio(&entorno.acta);
+    let recibido = entorno.proveedor.recibido();
+    assert_eq!(recibido.len(), 2, "una llamada para el acta y otra para la página");
+    let prompt = &recibido[1];
+    assert!(prompt.contains(&cambio), "el prompt lleva el id del cambio nuevo");
+    assert!(prompt.contains("El componente motor decide los turnos"), "y la página actual");
+    assert!(prompt.contains("Actualización del módulo"), "y el título del cambio");
+    assert!(prompt.contains("2026-12-05"), "y su fecha");
+
+    let (pagina, cuerpo) = entorno.biblioteca.leer_componente(PROYECTO, "motor").unwrap().unwrap();
+    assert!(pagina.fuentes.contains(&cambio), "la página guardada cita el cambio");
+    assert!(pagina.fuentes.contains(&REFERENCIA_VIEJA.to_owned()), "y conserva lo que ya citaba");
+    assert_eq!(pagina.origen, antes.origen, "el origen no cambia");
+    assert!(pagina.actualizada > entorno.acta.fecha, "la página queda actualizada ahora");
+    assert!(cuerpo.contains("Se actualizó el módulo"));
+    let indexada = entorno.escriba.indice.obtener("COMP:piloto:motor").unwrap().unwrap();
+    assert!(indexada.cuerpo.contains("Se actualizó el módulo"), "la página se reindexa");
+    assert_eq!(entorno.escriba.indice.trabajos_pendientes().unwrap(), 0);
+    assert!(entorno.escriba.indice.trabajos_con_error(Some(PROYECTO)).unwrap().is_empty());
+}
+
+#[test]
+fn actualizar_componente_sin_cambios_nuevos_no_llama_al_modelo() {
+    let entorno = entorno("", false, false, 1000, |acta, _| vec![Ok(respuesta_acta(acta))]);
+    // La página ya incorporó el cambio que va a producir el acta.
+    let incorporado = id_cambio(&entorno.acta);
+    let antes = guardar_pagina_componente(
+        &entorno,
+        "motor",
+        entorno.acta.fecha + Duracion::days(1),
+        &[incorporado.as_str()],
+    );
+    entorno.escriba.procesar_acta(PROYECTO, &entorno.acta.id).unwrap();
+    assert_eq!(entorno.escriba.indice.trabajos_pendientes().unwrap(), 1);
+
+    assert!(entorno.escriba.procesar_siguiente(Utc::now()).unwrap());
+
+    assert_eq!(entorno.proveedor.recibido().len(), 1, "solo la llamada del acta");
+    assert_eq!(entorno.biblioteca.leer_componente(PROYECTO, "motor").unwrap().unwrap(), antes);
+    assert_eq!(entorno.escriba.indice.trabajos_pendientes().unwrap(), 0);
+    assert!(entorno.escriba.indice.trabajos_con_error(Some(PROYECTO)).unwrap().is_empty());
+}
+
+#[test]
+fn actualizar_componente_sin_pagina_termina_sin_hacer_nada() {
+    let entorno = entorno("", false, false, 1000, |_, _| Vec::new());
+    entorno
+        .escriba
+        .indice
+        .asegurar_trabajo(TipoTrabajo::ActualizarComponente, PROYECTO, "motor")
+        .unwrap();
+
+    assert!(entorno.escriba.procesar_siguiente(Utc::now()).unwrap());
+
+    assert!(entorno.proveedor.recibido().is_empty());
+    assert!(entorno.biblioteca.leer_componente(PROYECTO, "motor").unwrap().is_none());
+    assert_eq!(entorno.escriba.indice.trabajos_pendientes().unwrap(), 0);
+    assert!(entorno.escriba.indice.trabajos_con_error(Some(PROYECTO)).unwrap().is_empty());
+}
+
+/// Guarda en la biblioteca un cambio de `PROYECTO` que toca `componentes`, con la fecha dada. Su
+/// cuerpo cita cada una de sus `fuentes`.
+fn guardar_cambio_de_prueba(
+    entorno: &Entorno,
+    id: &str,
+    fecha: DateTime<Utc>,
+    componentes: &[&str],
+    fuentes: &[&str],
+) {
+    let cambio = Cambio {
+        id: id.into(),
+        acta_id: None,
+        proyecto: PROYECTO.into(),
+        fecha,
+        agente: Agente { herramienta: "codex".into(), modelo: None },
+        titulo: format!("Título de {id}"),
+        componentes: componentes.iter().map(|c| (*c).to_owned()).collect(),
+        ubicacion: Ubicacion {
+            carpeta: "carpeta".into(),
+            rama: None,
+            commit: None,
+            integracion: EstadoIntegracion::SoloEnCopiaDeTrabajo,
+        },
+        archivos: Vec::new(),
+        commits: Vec::new(),
+        verificacion: Verificacion { estado: String::new(), pruebas: Vec::new() },
+        pendiente: String::new(),
+        origen: Origen::Acta,
+        fuentes: fuentes.iter().map(|f| (*f).to_owned()).collect(),
+        conversacion_no_identificada: false,
+        conversacion_pudo_quedar_incompleta: false,
+    };
+    let cuerpo = if fuentes.is_empty() {
+        "Se tocó el módulo (deducción).".to_owned()
+    } else {
+        fuentes
+            .iter()
+            .map(|fuente| format!("Se tocó el módulo [fuente: {fuente}]."))
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    };
+    entorno.biblioteca.guardar_cambio(&cambio, &cuerpo, "prueba").unwrap();
+}
+
+/// Encola y corre el trabajo que pone al día la página de `componente`.
+fn correr_actualizacion(entorno: &Entorno, componente: &str) {
+    entorno
+        .escriba
+        .indice
+        .asegurar_trabajo(TipoTrabajo::ActualizarComponente, PROYECTO, componente)
+        .unwrap();
+    assert!(entorno.escriba.procesar_siguiente(Utc::now()).unwrap());
+}
+
+#[test]
+fn actualizar_componente_incorpora_un_cambio_anterior_a_la_pagina() {
+    // Un acta que llegó mientras la página se actualizaba se procesa después: su cambio queda con
+    // una fecha anterior a la de la página y no por eso deja de estar pendiente.
+    let actualizada = Utc::now() - Duracion::hours(1);
+    let entorno = entorno("", false, false, 1000, |_, _| {
+        vec![Ok(pagina_con_el_cambio("C-prueba-tardio"))]
+    });
+    guardar_pagina_componente(&entorno, "motor", actualizada, &[]);
+    guardar_cambio_de_prueba(
+        &entorno,
+        "C-prueba-tardio",
+        actualizada - Duracion::minutes(20),
+        &["motor"],
+        &[],
+    );
+
+    correr_actualizacion(&entorno, "motor");
+
+    let recibido = entorno.proveedor.recibido();
+    assert_eq!(recibido.len(), 1);
+    assert!(recibido[0].contains("C-prueba-tardio"), "el cambio tardío va en el prompt");
+    let (pagina, _) = entorno.biblioteca.leer_componente(PROYECTO, "motor").unwrap().unwrap();
+    assert_eq!(pagina.incorporados, ["C-prueba-tardio"]);
+    assert!(pagina.fuentes.contains(&"C-prueba-tardio".to_owned()));
+
+    // Con nada nuevo, otra actualización no llama al modelo ni toca la página.
+    correr_actualizacion(&entorno, "motor");
+
+    assert_eq!(entorno.proveedor.recibido().len(), 1, "no hay una segunda llamada");
+    assert_eq!(
+        entorno.biblioteca.leer_componente(PROYECTO, "motor").unwrap().unwrap().0,
+        pagina
+    );
+    assert!(entorno.escriba.indice.trabajos_con_error(Some(PROYECTO)).unwrap().is_empty());
+}
+
+#[test]
+fn actualizar_componente_solo_envia_los_cambios_pendientes() {
+    let actualizada = Utc::now() - Duracion::hours(2);
+    let entorno = entorno("", false, false, 1000, |_, _| {
+        vec![Ok(pagina_con_el_cambio("C-prueba-nuevo"))]
+    });
+    guardar_pagina_componente(&entorno, "motor", actualizada, &["C-prueba-incorporado"]);
+    // Ya incorporado a la página: no se repite.
+    guardar_cambio_de_prueba(
+        &entorno,
+        "C-prueba-incorporado",
+        actualizada - Duracion::hours(1),
+        &["motor"],
+        &[],
+    );
+    // Más viejo que la ventana de actualización: es historia, no una novedad.
+    guardar_cambio_de_prueba(
+        &entorno,
+        "C-prueba-viejo",
+        actualizada - Duracion::days(8),
+        &["motor"],
+        &[],
+    );
+    // De otro componente.
+    guardar_cambio_de_prueba(
+        &entorno,
+        "C-prueba-otro-componente",
+        actualizada + Duracion::minutes(30),
+        &["interfaz"],
+        &[],
+    );
+    // El único pendiente.
+    guardar_cambio_de_prueba(
+        &entorno,
+        "C-prueba-nuevo",
+        actualizada + Duracion::minutes(30),
+        &["motor"],
+        &[],
+    );
+
+    correr_actualizacion(&entorno, "motor");
+
+    let recibido = entorno.proveedor.recibido();
+    assert_eq!(recibido.len(), 1);
+    assert!(recibido[0].contains("C-prueba-nuevo"));
+    for excluido in ["C-prueba-incorporado", "C-prueba-viejo", "C-prueba-otro-componente"] {
+        assert!(!recibido[0].contains(excluido), "{excluido} no debe ir en el prompt");
+    }
+    let (pagina, _) = entorno.biblioteca.leer_componente(PROYECTO, "motor").unwrap().unwrap();
+    assert_eq!(pagina.incorporados, ["C-prueba-incorporado", "C-prueba-nuevo"]);
+}
+
+#[test]
+fn actualizar_componente_conserva_solo_los_incorporados_dentro_de_la_ventana() {
+    let ahora = Utc::now();
+    let entorno = entorno("", false, false, 1000, |_, _| {
+        vec![Ok(pagina_con_el_cambio("C-prueba-reciente"))]
+    });
+    // La página lleva diez días sin ponerse al día. De lo que ya incorporó, un cambio sigue dentro
+    // de la ventana de siete días, otro quedó fuera y el tercero ya no existe.
+    guardar_pagina_componente(
+        &entorno,
+        "motor",
+        ahora - Duracion::days(10),
+        &["C-prueba-fuera", "C-prueba-dentro", "C-prueba-fantasma"],
+    );
+    guardar_cambio_de_prueba(&entorno, "C-prueba-fuera", ahora - Duracion::days(9), &["motor"], &[]);
+    guardar_cambio_de_prueba(&entorno, "C-prueba-dentro", ahora - Duracion::days(3), &["motor"], &[]);
+    // Pendientes: uno ya fuera de la ventana al terminar la actualización y otro reciente.
+    guardar_cambio_de_prueba(&entorno, "C-prueba-de-ocho-dias", ahora - Duracion::days(8), &["motor"], &[]);
+    guardar_cambio_de_prueba(&entorno, "C-prueba-reciente", ahora - Duracion::hours(2), &["motor"], &[]);
+
+    correr_actualizacion(&entorno, "motor");
+
+    let recibido = entorno.proveedor.recibido();
+    assert!(recibido[0].contains("C-prueba-de-ocho-dias") && recibido[0].contains("C-prueba-reciente"));
+    let (pagina, _) = entorno.biblioteca.leer_componente(PROYECTO, "motor").unwrap().unwrap();
+    assert_eq!(pagina.incorporados, ["C-prueba-dentro", "C-prueba-reciente"]);
+    assert!(pagina.actualizada >= ahora, "la página queda actualizada al corte de esta pasada");
+}
+
+#[test]
+fn actualizar_componente_acepta_las_fuentes_del_propio_cambio() {
+    let actualizada = Utc::now() - Duracion::hours(1);
+    let propia = "conv:codex:propia#m2";
+    let respuesta = format!(
+        "## Qué es\n\nEl componente motor decide los turnos [fuente: {REFERENCIA_VIEJA}].\n\n\
+         ## Estado actual\n\nSe usó la conversación [fuente: {propia}].\n\n\
+         ## Historia\n\n- Primera versión [fuente: {REFERENCIA_VIEJA}].\n\
+         - Cambio reciente [fuente: C-prueba-propio]."
+    );
+    let entorno = entorno("", false, false, 1000, |_, _| vec![Ok(respuesta)]);
+    guardar_pagina_componente(&entorno, "motor", actualizada, &[]);
+    // El cuerpo del cambio cita `propia`: es una referencia que el modelo ve en el prompt.
+    guardar_cambio_de_prueba(
+        &entorno,
+        "C-prueba-propio",
+        actualizada + Duracion::minutes(10),
+        &["motor"],
+        &[propia],
+    );
+
+    correr_actualizacion(&entorno, "motor");
+
+    let recibido = entorno.proveedor.recibido();
+    assert_eq!(recibido.len(), 1, "la respuesta pasa la validación al primer intento");
+    assert!(recibido[0].contains(propia), "el cuerpo del cambio va en el prompt");
+    let (pagina, _) = entorno.biblioteca.leer_componente(PROYECTO, "motor").unwrap().unwrap();
+    assert!(pagina.fuentes.contains(&propia.to_owned()));
+    assert!(entorno.escriba.indice.trabajos_con_error(Some(PROYECTO)).unwrap().is_empty());
 }

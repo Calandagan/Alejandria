@@ -4,6 +4,7 @@ use chrono::{DateTime, Local, NaiveDate, NaiveTime, SecondsFormat, Utc};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, named_params, params};
 use serde::de::{DeserializeOwned, IntoDeserializer};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
@@ -19,6 +20,9 @@ pub enum TipoDoc {
     Ficha,
     Conversacion,
     DocProyecto,
+    Idea,
+    Decision,
+    Componente,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -68,6 +72,14 @@ pub struct RegistroArchivo {
 pub enum TipoTrabajo {
     ProcesarActa,
     Ficha,
+    /// La pasada de lectura de un lote de la reconstrucción; el objetivo es el id del lote.
+    ReconstruirLectura,
+    /// Un objetivo del armado de la reconstrucción (`componente:<c>`, `ficha`, `linea:<mes>`, …).
+    ReconstruirArmado,
+    /// Pone al día la página de un componente con los cambios posteriores a su última
+    /// actualización; el objetivo es el nombre del componente. Va con las actas, no con la
+    /// reconstrucción.
+    ActualizarComponente,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -250,20 +262,40 @@ impl Indice {
                  FROM documentos AS d JOIN documentos_fts AS f ON f.rowid = d.rowid
                  WHERE d.id = ?1",
                 [id],
-                |fila| {
-                    Ok(DocIndexado {
-                        id: fila.get(0)?,
-                        proyecto: fila.get(1)?,
-                        tipo: leer_enum(fila, 2)?,
-                        titulo: fila.get(3)?,
-                        cuerpo: fila.get(4)?,
-                        ruta: fila.get(5)?,
-                        fecha: fila.get(6)?,
-                        agente: fila.get(7)?,
-                    })
-                },
+                leer_documento,
             )
             .optional()?)
+    }
+
+    /// Los documentos de los proyectos (`DocProyecto`) indexados para `proyecto`, por id.
+    pub fn documentos_de_proyecto(&self, proyecto: &str) -> Result<Vec<DocIndexado>> {
+        let conexion = self.conexion()?;
+        let mut consulta = conexion.prepare(
+            "SELECT d.id, d.proyecto, d.tipo, d.titulo, f.cuerpo, d.ruta, d.fecha, d.agente
+             FROM documentos AS d JOIN documentos_fts AS f ON f.rowid = d.rowid
+             WHERE d.proyecto = ?1 AND d.tipo = ?2
+             ORDER BY d.id",
+        )?;
+        let filas = consulta.query_map(
+            params![proyecto, texto_enum(&TipoDoc::DocProyecto)?],
+            leer_documento,
+        )?;
+        Ok(filas.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Borra un documento, su texto en FTS5 y los archivos que registró (`registrar_archivos`).
+    /// Un id que no está indexado no es un error.
+    pub fn borrar_documento(&self, id: &str) -> Result<()> {
+        let mut conexion = self.conexion()?;
+        let transaccion = conexion.transaction()?;
+        transaccion.execute(
+            "DELETE FROM documentos_fts WHERE rowid IN (SELECT rowid FROM documentos WHERE id = ?1)",
+            [id],
+        )?;
+        transaccion.execute("DELETE FROM documentos WHERE id = ?1", [id])?;
+        transaccion.execute("DELETE FROM archivos_tocados WHERE cambio_id = ?1", [id])?;
+        transaccion.commit()?;
+        Ok(())
     }
 
     /// Borra los documentos, su texto en FTS5 y el historial de archivos.
@@ -419,13 +451,20 @@ impl Indice {
     /// Crea un trabajo para un acta huérfana. Los pendientes, en curso y errores explícitos
     /// bloquean duplicados; solo `reintentar` mueve un error de vuelta a la cola.
     pub fn asegurar_trabajo_acta(&self, proyecto: &str, objetivo: &str) -> Result<bool> {
+        self.asegurar_trabajo(TipoTrabajo::ProcesarActa, proyecto, objetivo)
+    }
+
+    /// Crea un trabajo si no hay otro del mismo tipo, proyecto y objetivo pendiente, en curso o
+    /// en error. Devuelve `true` si lo creó.
+    pub fn asegurar_trabajo(&self, tipo: TipoTrabajo, proyecto: &str, objetivo: &str) -> Result<bool> {
+        let tipo = texto_enum(&tipo)?;
         let mut conexion = self.conexion()?;
         let transaccion = conexion.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let existente: bool = transaccion.query_row(
             "SELECT EXISTS (SELECT 1 FROM trabajos
-             WHERE tipo = 'procesar_acta' AND proyecto = ?1 AND objetivo = ?2
+             WHERE tipo = ?1 AND proyecto = ?2 AND objetivo = ?3
                AND estado IN ('pendiente', 'en_curso', 'error'))",
-            params![proyecto, objetivo],
+            params![tipo, proyecto, objetivo],
             |fila| fila.get(0),
         )?;
         if existente {
@@ -434,8 +473,8 @@ impl Indice {
         }
         transaccion.execute(
             "INSERT INTO trabajos (tipo, proyecto, objetivo, estado, creado)
-             VALUES ('procesar_acta', ?1, ?2, 'pendiente', ?3)",
-            params![proyecto, objetivo, fecha_utc(Utc::now())],
+             VALUES (?1, ?2, ?3, 'pendiente', ?4)",
+            params![tipo, proyecto, objetivo, fecha_utc(Utc::now())],
         )?;
         transaccion.commit()?;
         Ok(true)
@@ -452,6 +491,39 @@ impl Indice {
         )?)
     }
 
+    /// Si hay un trabajo de reconstrucción del proyecto en curso. `rehacer` no toca la
+    /// reconstrucción mientras uno corre.
+    pub fn trabajo_de_reconstruccion_en_curso(&self, proyecto: &str) -> Result<bool> {
+        Ok(self.conexion()?.query_row(
+            "SELECT EXISTS (SELECT 1 FROM trabajos
+             WHERE proyecto = ?1 AND tipo LIKE 'reconstruir_%' AND estado = 'en_curso')",
+            [proyecto],
+            |fila| fila.get(0),
+        )?)
+    }
+
+    /// Borra los trabajos de reconstrucción del proyecto que no terminaron (pendientes, en curso
+    /// o en error): un plan rehecho no debe ejecutar objetivos del anterior.
+    pub fn borrar_trabajos_de_reconstruccion(&self, proyecto: &str) -> Result<usize> {
+        Ok(self.conexion()?.execute(
+            "DELETE FROM trabajos
+             WHERE proyecto = ?1 AND tipo LIKE 'reconstruir_%' AND estado != 'terminado'",
+            [proyecto],
+        )?)
+    }
+
+    /// Reabre, como `reintentar_trabajos`, los trabajos en error cuyo error es exactamente `texto`.
+    pub fn reabrir_con_error(&self, texto: &str) -> Result<usize> {
+        Ok(self.conexion()?.execute(
+            "UPDATE trabajos SET estado = 'pendiente', intentos = 0, proximo_intento = NULL,
+                 error = NULL, terminado = NULL, esperas_disponibilidad = 0, disponibilidad_desde = NULL
+             WHERE estado = 'error' AND error = ?1",
+            [texto],
+        )?)
+    }
+
+    /// Toma el pendiente elegible más antiguo. Las actas y las fichas van antes que la
+    /// reconstrucción: una reconstrucción larga no debe demorar el día a día.
     pub fn tomar_trabajo(&self, ahora: DateTime<Utc>) -> Result<Option<Trabajo>> {
         let mut conexion = self.conexion()?;
         let transaccion = conexion.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -461,7 +533,8 @@ impl Indice {
                  WHERE id = (
                     SELECT id FROM trabajos WHERE estado = 'pendiente'
                        AND (proximo_intento IS NULL OR proximo_intento <= ?1)
-                    ORDER BY creado, id LIMIT 1
+                    ORDER BY CASE WHEN tipo LIKE 'reconstruir_%' THEN 1 ELSE 0 END, creado, id
+                    LIMIT 1
                  )
                  RETURNING id, tipo, proyecto, objetivo, intentos, esperas_frescura",
                 [fecha_utc(ahora)],
@@ -661,6 +734,84 @@ impl Indice {
         })
     }
 
+    /// El uso registrado desde `desde` por los trabajos de reconstrucción del proyecto, con el
+    /// de cada intento (también los que fallaron).
+    pub fn uso_reconstruccion(&self, proyecto: &str, desde: DateTime<Utc>) -> Result<Uso> {
+        let (tokens_entrada, tokens_salida, costo_usd): (i64, i64, Option<f64>) =
+            self.conexion()?.query_row(
+                "SELECT COALESCE(SUM(uso.tokens_entrada), 0), COALESCE(SUM(uso.tokens_salida), 0),
+                        SUM(uso.costo_usd)
+                 FROM uso_intentos AS uso JOIN trabajos ON trabajos.id = uso.trabajo_id
+                 WHERE trabajos.proyecto = ?1 AND trabajos.tipo LIKE 'reconstruir_%'
+                   AND uso.fecha >= ?2",
+                params![proyecto, fecha_utc(desde)],
+                |fila| Ok((fila.get(0)?, fila.get(1)?, fila.get(2)?)),
+            )?;
+        Ok(Uso {
+            tokens_entrada: u64::try_from(tokens_entrada)?,
+            tokens_salida: u64::try_from(tokens_salida)?,
+            costo_usd,
+        })
+    }
+
+    /// El error que dejó el último fallo del trabajo, si tiene uno. Un trabajo que se reintenta
+    /// lo conserva hasta que termina.
+    pub(crate) fn error_de_trabajo(&self, id: i64) -> Result<Option<String>> {
+        Ok(self
+            .conexion()?
+            .query_row("SELECT error FROM trabajos WHERE id = ?1", [id], |fila| fila.get(0))
+            .optional()?
+            .flatten())
+    }
+
+    /// Los objetivos de los trabajos de un tipo y proyecto que quedaron en error definitivo (sin
+    /// más reintentos) con un error que contiene `texto`.
+    pub fn objetivos_con_error_definitivo(
+        &self,
+        tipo: TipoTrabajo,
+        proyecto: &str,
+        texto: &str,
+    ) -> Result<HashSet<String>> {
+        let conexion = self.conexion()?;
+        // `instr` y no `LIKE`: el texto se busca tal cual, sin comodines.
+        let mut consulta = conexion.prepare(
+            "SELECT DISTINCT objetivo FROM trabajos
+             WHERE tipo = ?1 AND proyecto = ?2 AND estado = 'error'
+               AND instr(COALESCE(error, ''), ?3) > 0",
+        )?;
+        let filas = consulta.query_map(params![texto_enum(&tipo)?, proyecto, texto], |fila| fila.get(0))?;
+        Ok(filas.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Cuántos trabajos de reconstrucción del proyecto están en error definitivo por una causa
+    /// que ni es una respuesta que no pasó la validación (su error contiene `validacion`) ni un
+    /// presupuesto agotado (su error es exactamente `presupuesto`). Esos trabajos detienen el plan.
+    pub fn trabajos_de_reconstruccion_detenidos(
+        &self,
+        proyecto: &str,
+        validacion: &str,
+        presupuesto: &str,
+    ) -> Result<usize> {
+        let cantidad: i64 = self.conexion()?.query_row(
+            "SELECT count(*) FROM trabajos
+             WHERE proyecto = ?1 AND tipo LIKE 'reconstruir_%' AND estado = 'error'
+               AND instr(COALESCE(error, ''), ?2) = 0 AND COALESCE(error, '') != ?3",
+            params![proyecto, validacion, presupuesto],
+            |fila| fila.get(0),
+        )?;
+        Ok(usize::try_from(cantidad)?)
+    }
+
+    /// Los objetivos distintos de los trabajos de un tipo y proyecto, en cualquier estado.
+    pub(crate) fn objetivos_de_trabajos(&self, tipo: TipoTrabajo, proyecto: &str) -> Result<Vec<String>> {
+        let conexion = self.conexion()?;
+        let mut consulta = conexion.prepare(
+            "SELECT DISTINCT objetivo FROM trabajos WHERE tipo = ?1 AND proyecto = ?2 ORDER BY objetivo",
+        )?;
+        let filas = consulta.query_map(params![texto_enum(&tipo)?, proyecto], |fila| fila.get(0))?;
+        Ok(filas.collect::<rusqlite::Result<_>>()?)
+    }
+
     pub fn lectura(&self, lector: &str, archivo: &str) -> Result<Option<(i64, i64)>> {
         Ok(self
             .conexion()?
@@ -785,6 +936,19 @@ fn leer_enum<T: DeserializeOwned>(fila: &Row<'_>, columna: usize) -> rusqlite::R
             rusqlite::types::Type::Text,
             Box::new(error),
         )
+    })
+}
+
+fn leer_documento(fila: &Row<'_>) -> rusqlite::Result<DocIndexado> {
+    Ok(DocIndexado {
+        id: fila.get(0)?,
+        proyecto: fila.get(1)?,
+        tipo: leer_enum(fila, 2)?,
+        titulo: fila.get(3)?,
+        cuerpo: fila.get(4)?,
+        ruta: fila.get(5)?,
+        fecha: fila.get(6)?,
+        agente: fila.get(7)?,
     })
 }
 

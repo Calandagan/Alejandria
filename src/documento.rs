@@ -6,6 +6,16 @@ pub fn serializar<T: Serialize>(enc: &T, cuerpo: &str) -> Result<String> {
     Ok(format!("+++\n{toml}+++\n\n{cuerpo}\n"))
 }
 
+/// Huella FNV-1a de 64 bits sobre los bytes UTF-8, en 16 dígitos hexadecimales en minúscula.
+pub fn huella(texto: &str) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in texto.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
 pub fn parsear<T: DeserializeOwned>(texto: &str) -> Result<(T, String)> {
     let (apertura, resto) = texto.split_once('\n').context("falta el encabezado TOML")?;
     if apertura.trim_end_matches('\r') != "+++" {

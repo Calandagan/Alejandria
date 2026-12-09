@@ -2,20 +2,23 @@ mod javascript;
 
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
+use std::time::{Duration, SystemTime};
 
-use anyhow::Result;
-use chrono::{Days, Local};
+use anyhow::{Context, Result};
 use regex::{Regex, RegexSet};
 use serde_json::Value;
 
 use super::{
-    Conversacion, Lector, Lectura, Metadatos, Paso, Respuesta, Rol, SalidaPrueba,
-    archivos_con_extension, fecha_de, fragmentos_texto, leer_lineas, sesion_de_archivo, textos,
-    tokens_de,
+    Conversacion, Lector, Lectura, Metadatos, Paso, Respuesta, Rol, SalidaPrueba, abrir_lineas,
+    entradas, fecha_de, fragmentos_texto, leer_lineas, sesion_de_archivo, textos, tokens_de,
 };
+use crate::proyectos::ruta_dentro_de;
 
 pub struct LectorCodex {
     pub raiz: PathBuf,
+    /// Carpeta de sesiones archivadas (`archived_sessions`), si existe.
+    pub archivadas: Option<PathBuf>,
+    /// Antigüedad máxima, en días, de las sesiones que el modo vivo considera.
     pub dias: u32,
 }
 
@@ -50,27 +53,105 @@ static CELDA_EN_CURSO: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?m)^Script running with cell ID (\d+)").expect("regex de celda en curso válida")
 });
 
-impl Lector for LectorCodex {
-    fn herramienta(&self) -> &'static str {
-        "codex"
-    }
-
-    fn candidatos(&self, _ubicaciones: &[String]) -> Result<Vec<PathBuf>> {
-        let hoy = Local::now().date_naive();
+impl LectorCodex {
+    /// Las sesiones `.jsonl` y `.jsonl.zst` de `raiz` y de `archivadas` cuyo `cwd` cae dentro de
+    /// alguna ubicación, ordenadas. Con `desde`, solo las modificadas desde esa fecha.
+    fn sesiones(&self, ubicaciones: &[String], desde: Option<SystemTime>) -> Result<Vec<PathBuf>> {
+        let mut encontradas = Vec::new();
+        for carpeta in std::iter::once(&self.raiz).chain(&self.archivadas) {
+            recorrer_sesiones(carpeta, &mut encontradas)?;
+        }
         let mut archivos = Vec::new();
-        for dias in 0..self.dias {
-            let Some(fecha) = hoy.checked_sub_days(Days::new(u64::from(dias))) else {
-                break;
-            };
-            let carpeta = self
-                .raiz
-                .join(fecha.format("%Y").to_string())
-                .join(fecha.format("%m").to_string())
-                .join(fecha.format("%d").to_string());
-            archivos.extend(archivos_con_extension(&carpeta, "jsonl")?);
+        for (ruta, modificada) in encontradas {
+            if desde.is_some_and(|minima| modificada < minima) {
+                continue;
+            }
+            match cwd_de_sesion_codex(&ruta) {
+                Ok(Some(cwd))
+                    if ubicaciones
+                        .iter()
+                        .any(|ubicacion| ruta_dentro_de(&cwd, ubicacion)) =>
+                {
+                    archivos.push(ruta);
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::warn!(
+                        ruta = %ruta.display(),
+                        "Se omitió una sesión de Codex cuya primera línea no se pudo leer: {error:#}"
+                    );
+                }
+            }
         }
         archivos.sort();
         Ok(archivos)
+    }
+}
+
+/// Junta, con su fecha de modificación, los `.jsonl` y `.jsonl.zst` de `carpeta` y de sus
+/// subcarpetas. No sigue enlaces.
+fn recorrer_sesiones(carpeta: &Path, sesiones: &mut Vec<(PathBuf, SystemTime)>) -> Result<()> {
+    for entrada in entradas(carpeta)? {
+        let entrada = entrada?;
+        let tipo = entrada.file_type()?;
+        let ruta = entrada.path();
+        if tipo.is_dir() {
+            recorrer_sesiones(&ruta, sesiones)?;
+        } else if tipo.is_file() && es_archivo_de_sesion(&ruta) {
+            let modificada = entrada
+                .metadata()
+                .and_then(|metadata| metadata.modified())
+                .with_context(|| format!("leer la fecha de {}", ruta.display()))?;
+            sesiones.push((ruta, modificada));
+        }
+    }
+    Ok(())
+}
+
+fn es_archivo_de_sesion(ruta: &Path) -> bool {
+    let nombre = ruta
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_ascii_lowercase();
+    nombre.ends_with(".jsonl") || nombre.ends_with(".jsonl.zst")
+}
+
+/// El `cwd` de una sesión de Codex: `session_meta.payload.cwd` de su primera línea. Solo lee esa
+/// línea. `None` si la primera línea no es un `session_meta` con `cwd`.
+pub fn cwd_de_sesion_codex(archivo: &Path) -> Result<Option<String>> {
+    let mut lector = abrir_lineas(archivo)?;
+    let mut linea = Vec::new();
+    lector
+        .read_until(b'\n', &mut linea)
+        .with_context(|| format!("leer {}", archivo.display()))?;
+    let Ok(linea) = serde_json::from_slice::<Value>(&linea) else {
+        return Ok(None);
+    };
+    if linea["type"].as_str() != Some("session_meta") {
+        return Ok(None);
+    }
+    Ok(linea["payload"]["cwd"].as_str().map(str::to_owned))
+}
+
+/// Herramienta con que se guardan las copias de Codex (`conversaciones/codex/`).
+pub const HERRAMIENTA: &str = "codex";
+
+impl Lector for LectorCodex {
+    fn herramienta(&self) -> &'static str {
+        HERRAMIENTA
+    }
+
+    /// Las sesiones modificadas en los últimos `dias` días, sin importar en qué carpeta de fecha
+    /// estén: una sesión reanudada sigue en la carpeta del día en que empezó.
+    fn candidatos(&self, ubicaciones: &[String]) -> Result<Vec<PathBuf>> {
+        let desde =
+            SystemTime::now().checked_sub(Duration::from_secs(u64::from(self.dias) * 86_400));
+        self.sesiones(ubicaciones, desde)
+    }
+
+    fn candidatos_historicos(&self, ubicaciones: &[String]) -> Result<Vec<PathBuf>> {
+        self.sesiones(ubicaciones, None)
     }
 
     fn leer(&self, archivo: &Path, pruebas: &RegexSet) -> Result<Option<Conversacion>> {

@@ -660,3 +660,34 @@ fn r3_abrir_limpia_los_errores_superados_de_forma_idempotente() {
         assert_eq!(uso, (None, 5));
     }
 }
+
+#[test]
+fn actas_tienen_prioridad_sobre_la_reconstruccion() {
+    let (_dir, indice) = indice_temporal();
+    assert!(indice.asegurar_trabajo(TipoTrabajo::ReconstruirLectura, "demo", "L0001").unwrap());
+    assert!(indice.asegurar_trabajo_acta("demo", "A-1").unwrap());
+    // Igual que con las actas, un trabajo vivo no se duplica.
+    assert!(!indice.asegurar_trabajo(TipoTrabajo::ReconstruirLectura, "demo", "L0001").unwrap());
+
+    let primero = indice.tomar_trabajo(Utc::now()).unwrap().unwrap();
+    let segundo = indice.tomar_trabajo(Utc::now()).unwrap().unwrap();
+
+    assert_eq!((primero.tipo, primero.objetivo.as_str()), (TipoTrabajo::ProcesarActa, "A-1"));
+    assert_eq!((segundo.tipo, segundo.objetivo.as_str()), (TipoTrabajo::ReconstruirLectura, "L0001"));
+    assert!(indice.tomar_trabajo(Utc::now()).unwrap().is_none());
+}
+
+#[test]
+fn actualizar_componente_tiene_la_prioridad_de_las_actas() {
+    let (_dir, indice) = indice_temporal();
+    assert!(indice.asegurar_trabajo(TipoTrabajo::ReconstruirLectura, "demo", "L0001").unwrap());
+    assert!(indice.asegurar_trabajo(TipoTrabajo::ActualizarComponente, "demo", "motor").unwrap());
+    // Un trabajo vivo del mismo componente no se duplica.
+    assert!(!indice.asegurar_trabajo(TipoTrabajo::ActualizarComponente, "demo", "motor").unwrap());
+
+    let primero = indice.tomar_trabajo(Utc::now()).unwrap().unwrap();
+    let segundo = indice.tomar_trabajo(Utc::now()).unwrap().unwrap();
+
+    assert_eq!((primero.tipo, primero.objetivo.as_str()), (TipoTrabajo::ActualizarComponente, "motor"));
+    assert_eq!((segundo.tipo, segundo.objetivo.as_str()), (TipoTrabajo::ReconstruirLectura, "L0001"));
+}

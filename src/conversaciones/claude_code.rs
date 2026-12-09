@@ -20,9 +20,12 @@ pub fn codificar_carpeta_claude(ruta: &str) -> String {
         .collect()
 }
 
+/// Herramienta con que se guardan las copias de Claude Code (`conversaciones/claude_code/`).
+pub const HERRAMIENTA: &str = "claude_code";
+
 impl Lector for LectorClaudeCode {
     fn herramienta(&self) -> &'static str {
-        "claude_code"
+        HERRAMIENTA
     }
 
     fn candidatos(&self, ubicaciones: &[String]) -> Result<Vec<PathBuf>> {

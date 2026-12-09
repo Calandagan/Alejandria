@@ -15,10 +15,11 @@ use super::comun::{
     en_bloqueante, error_interno, no_encontrado, proyecto_registrado, renderizar, segmento_valido,
 };
 
-struct FuenteVista {
-    texto: String,
-    enlace: String,
-    vinculada: bool,
+/// Una fuente citada, con su enlace cuando apunta a un mensaje de una conversación.
+pub(super) struct FuenteVista {
+    pub(super) texto: String,
+    pub(super) enlace: String,
+    pub(super) vinculada: bool,
 }
 
 #[derive(Template)]
@@ -201,7 +202,7 @@ fn vista_de_documento(documento: &DocIndexado, slug: &str) -> EntradaTemplate {
     }
 }
 
-fn fuente_vista(referencia: &str) -> FuenteVista {
+pub(super) fn fuente_vista(referencia: &str) -> FuenteVista {
     if let Some(referencia) = referencia.strip_prefix("conv:")
         && let Some((referencia_sesion, numero)) = referencia.rsplit_once("#m")
         && let Some((herramienta, sesion)) = referencia_sesion.split_once(':')

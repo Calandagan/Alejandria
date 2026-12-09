@@ -15,13 +15,20 @@ datos = "datos"
 # How often the watcher copies agent conversations and re-reads project documents.
 intervalo_conversaciones_seg = 60
 intervalo_documentos_min = 360
-# Codex sessions are read from the last N days of ~/.codex/sessions/YYYY/MM/DD.
+# The watcher reads Codex sessions modified in the last N days (any date folder, including
+# resumed and archived ones). `alejandria importar` ignores this limit.
 dias_codex = 3
 
 [fuentes]
 # Conversation transcripts that the watcher copies (read-only).
 claude_code = "~/.claude/projects"
 codex = "~/.codex/sessions"
+# OpenCode keeps its sessions in a SQLite database; it is opened read-only. Uncomment to read it.
+# opencode = "~/.local/share/opencode/opencode.db"
+# Antigravity keeps a transcript and some Markdown artifacts per conversation under `brain/`, and a
+# small SQLite database per conversation under `conversations/`; everything is read-only. Uncomment
+# to read it.
+# antigravity = "~/.gemini/antigravity"
 
 [exclusiones]
 # Files that are never read, copied or indexed. Add your own secret folders here.

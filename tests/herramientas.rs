@@ -4,21 +4,26 @@ use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
 
+use alejandria::app::{self, App};
 use alejandria::biblioteca::Biblioteca;
+use alejandria::config::{
+    Config, ConfigExclusiones, ConfigFuentes, ConfigRutas, ConfigServidor, ConfigVigilante,
+};
 use alejandria::escriba::Escriba;
 use alejandria::escriba::proveedor::ProveedorFijo;
 use alejandria::indice::{Consulta, DocIndexado, Indice, TipoDoc, TipoTrabajo};
 use alejandria::modelo::{
-    Acta, Agente, ArchivoTocado, Cambio, EstadoIntegracion, FuenteArchivo, Origen, Ubicacion,
-    Prueba, ResultadoPrueba, Verificacion, id_cambio_de_acta,
+    Acta, Agente, ArchivoTocado, Cambio, Decision, EstadoDecision, EstadoIdea, EstadoIntegracion,
+    FuenteArchivo, Idea, Origen, PaginaComponente, Prueba, ResultadoPrueba, Ubicacion,
+    Verificacion, id_cambio_de_acta,
 };
 use alejandria::proyectos::cargar_proyectos;
 use alejandria::secretos::{Exclusiones, Filtro};
 use alejandria::servicio::herramientas::{
-    Estado, ParamsActa, buscar, donde_quedamos, donde_quedamos_estructurado, historial_archivo,
-    leer, registrar_acta,
+    Estado, ParamsActa, buscar, doc_de_cambio, doc_de_componente, doc_de_decision, doc_de_idea,
+    donde_quedamos, donde_quedamos_estructurado, historial_archivo, leer, registrar_acta,
 };
-use chrono::{TimeZone, Utc};
+use chrono::{DateTime, TimeZone, Utc};
 use serde_json::json;
 use tempfile::TempDir;
 
@@ -491,6 +496,7 @@ fn acta_registrada_por_mcp_sirve_al_escriba() {
         proveedor: proveedor.clone(),
         tope_tokens_diario: 1000,
         exclusiones: Exclusiones::desde(&[], temporal.path()).unwrap(),
+        datos: temporal.path().to_path_buf(),
     };
     escriba
         .procesar_acta(&trabajo.proyecto, &trabajo.objetivo)
@@ -1316,4 +1322,418 @@ fn r8_nueve_cambios_largos_muestran_seis_en_mcp_dentro_del_tope_total() {
     }
     let web = donde_quedamos_estructurado(&estado, PROYECTO).unwrap().unwrap();
     assert_eq!(web.ultimos_cambios().len(), 8);
+}
+
+const CANARIO: &str = "ghp_CANARIOabcdefghijklmnopqrstuvwxyz0123";
+
+fn fecha_de_prueba() -> DateTime<Utc> {
+    Utc.with_ymd_and_hms(2026, 12, 5, 15, 30, 12).unwrap()
+}
+
+fn idea_de_prueba() -> Idea {
+    Idea {
+        id: "I-0000abcd".into(),
+        proyecto: PROYECTO.into(),
+        titulo: "Cachear el índice".into(),
+        estado: EstadoIdea::AMedias,
+        componentes: vec!["motor".into()],
+        fecha: fecha_de_prueba(),
+        actualizada: fecha_de_prueba(),
+        origen: Origen::Reconstruido,
+        fuentes: vec!["conv:codex:s1#m3".into(), "commit:abc1234".into()],
+        revisada: false,
+    }
+}
+
+fn decision_de_prueba() -> Decision {
+    Decision {
+        id: "D-0000abcd".into(),
+        proyecto: PROYECTO.into(),
+        titulo: "Usar SQLite como índice".into(),
+        estado: EstadoDecision::Vigente,
+        componentes: vec!["indice".into()],
+        fecha: fecha_de_prueba(),
+        actualizada: fecha_de_prueba(),
+        origen: Origen::Reconstruido,
+        fuentes: vec!["commit:abc1234".into()],
+        revisada: false,
+    }
+}
+
+fn pagina_de_prueba() -> PaginaComponente {
+    PaginaComponente {
+        proyecto: PROYECTO.into(),
+        componente: "motor".into(),
+        actualizada: fecha_de_prueba(),
+        origen: Origen::Reconstruido,
+        fuentes: vec!["conv:codex:s1#m3".into()],
+        incorporados: Vec::new(),
+    }
+}
+
+/// Guarda en la biblioteca y en el índice una idea, una decisión y una página de componente.
+fn guardar_e_indexar_los_tres_tipos(estado: &Estado) {
+    let (idea, decision, pagina) = (idea_de_prueba(), decision_de_prueba(), pagina_de_prueba());
+    let biblioteca = &estado.biblioteca;
+    biblioteca.guardar_idea(&idea, "Guardar el resultado de cada consulta.", "reconstructor").unwrap();
+    biblioteca.guardar_decision(&decision, "Una sola base local sin servidor.", "reconstructor").unwrap();
+    biblioteca.guardar_componente(&pagina, "El motor decide los turnos.", "reconstructor").unwrap();
+    for documento in [
+        doc_de_idea(&idea, "Guardar el resultado de cada consulta."),
+        doc_de_decision(&decision, "Una sola base local sin servidor."),
+        doc_de_componente(&pagina, "El motor decide los turnos."),
+    ] {
+        estado.indice.indexar(&documento).unwrap();
+    }
+}
+
+#[test]
+fn leer_idea_por_id() {
+    let (_temporal, estado) = entorno(None);
+    guardar_e_indexar_los_tres_tipos(&estado);
+
+    let completo = leer(&estado, "I-0000abcd", "completo").unwrap();
+    let resumen = leer(&estado, "I-0000abcd", "resumen").unwrap();
+
+    assert!(completo.starts_with("I-0000abcd · idea · atlas · "), "{completo}");
+    assert!(completo.contains("Cachear el índice"), "{completo}");
+    assert!(completo.contains("Estado: a medias"), "{completo}");
+    assert!(completo.contains("Guardar el resultado de cada consulta."), "{completo}");
+    assert!(resumen.contains("Estado: a medias"), "{resumen}");
+}
+
+#[test]
+fn leer_decision_y_componente_por_id() {
+    let (_temporal, estado) = entorno(None);
+    guardar_e_indexar_los_tres_tipos(&estado);
+
+    let decision = leer(&estado, "D-0000abcd", "completo").unwrap();
+    let pagina = leer(&estado, "COMP:atlas:motor", "completo").unwrap();
+
+    assert!(decision.starts_with("D-0000abcd · decisión · atlas · "), "{decision}");
+    assert!(decision.contains("Usar SQLite como índice"), "{decision}");
+    assert!(decision.contains("Estado: vigente"), "{decision}");
+    assert!(decision.contains("Una sola base local sin servidor."), "{decision}");
+    assert!(pagina.starts_with("COMP:atlas:motor · componente · atlas · "), "{pagina}");
+    assert!(pagina.contains("El motor decide los turnos."), "{pagina}");
+}
+
+#[test]
+fn leer_fuentes_de_idea_decision_y_componente_lista_las_del_documento() {
+    let (_temporal, estado) = entorno(None);
+    guardar_e_indexar_los_tres_tipos(&estado);
+
+    for (id, esperadas) in [
+        ("I-0000abcd", vec!["conv:codex:s1#m3", "commit:abc1234"]),
+        ("D-0000abcd", vec!["commit:abc1234"]),
+        ("COMP:atlas:motor", vec!["conv:codex:s1#m3"]),
+    ] {
+        let salida = leer(&estado, id, "fuentes").unwrap();
+        // La primera línea es el encabezado; el resto son las fuentes.
+        assert_eq!(salida.lines().skip(1).collect::<Vec<_>>(), esperadas, "{id}");
+    }
+}
+
+#[test]
+fn leer_fuentes_de_una_idea_sin_fuentes_lo_dice() {
+    let (_temporal, estado) = entorno(None);
+    let mut idea = idea_de_prueba();
+    idea.fuentes.clear();
+    estado.biblioteca.guardar_idea(&idea, "Sin citas.", "reconstructor").unwrap();
+    estado.indice.indexar(&doc_de_idea(&idea, "Sin citas.")).unwrap();
+
+    let salida = leer(&estado, "I-0000abcd", "fuentes").unwrap();
+
+    assert!(salida.ends_with("(sin fuentes explícitas registradas)"), "{salida}");
+}
+
+#[test]
+fn documentos_nuevos_estan_en_el_indice_con_su_tipo_y_su_ruta() {
+    let idea = doc_de_idea(&idea_de_prueba(), "Cuerpo.");
+    let decision = doc_de_decision(&decision_de_prueba(), "Cuerpo.");
+    let pagina = doc_de_componente(&pagina_de_prueba(), "Cuerpo.");
+
+    assert_eq!((idea.id.as_str(), idea.tipo), ("I-0000abcd", TipoDoc::Idea));
+    assert_eq!((decision.id.as_str(), decision.tipo), ("D-0000abcd", TipoDoc::Decision));
+    assert_eq!((pagina.id.as_str(), pagina.tipo), ("COMP:atlas:motor", TipoDoc::Componente));
+    assert_eq!(idea.ruta, "ideas/I-0000abcd.md");
+    assert_eq!(decision.ruta, "decisiones/D-0000abcd.md");
+    assert_eq!(pagina.ruta, "componentes/motor.md");
+    assert_eq!(idea.titulo, "Cachear el índice");
+    assert!(idea.proyecto == PROYECTO && decision.proyecto == PROYECTO && pagina.proyecto == PROYECTO);
+}
+
+#[test]
+fn el_cuerpo_indexado_empieza_con_el_estado_legible() {
+    for (estado, texto) in [
+        (EstadoIdea::Hecha, "hecha"),
+        (EstadoIdea::AMedias, "a medias"),
+        (EstadoIdea::Abandonada, "abandonada"),
+        (EstadoIdea::Enterrada, "enterrada"),
+    ] {
+        let mut idea = idea_de_prueba();
+        idea.estado = estado;
+        let cuerpo = doc_de_idea(&idea, "Texto de la idea.").cuerpo;
+        assert_eq!(cuerpo, format!("Estado: {texto}\n\nTexto de la idea."));
+    }
+    for (estado, texto) in [
+        (EstadoDecision::Vigente, "vigente"),
+        (EstadoDecision::Descartada, "descartada"),
+    ] {
+        let mut decision = decision_de_prueba();
+        decision.estado = estado;
+        let cuerpo = doc_de_decision(&decision, "Texto de la decisión.").cuerpo;
+        assert_eq!(cuerpo, format!("Estado: {texto}\n\nTexto de la decisión."));
+    }
+}
+
+#[test]
+fn documentos_nuevos_se_indexan_sin_secretos() {
+    let mut idea = idea_de_prueba();
+    idea.titulo = format!("Probar con {CANARIO}");
+    let cuerpo = format!("El token era {CANARIO}.");
+
+    let documentos = [
+        doc_de_idea(&idea, &cuerpo),
+        doc_de_decision(&decision_de_prueba(), &cuerpo),
+        doc_de_componente(&pagina_de_prueba(), &cuerpo),
+    ];
+
+    for documento in documentos {
+        assert!(!documento.titulo.contains("CANARIO") && !documento.cuerpo.contains("CANARIO"));
+        assert!(documento.cuerpo.contains("[secreto eliminado"), "{}", documento.cuerpo);
+    }
+}
+
+#[test]
+fn buscar_filtra_por_tipo_idea() {
+    let (_temporal, estado) = entorno(None);
+    guardar_e_indexar_los_tres_tipos(&estado);
+    estado
+        .indice
+        .indexar(&doc_de_idea(&Idea { id: "I-1111aaaa".into(), ..idea_de_prueba() }, "La base local importa."))
+        .unwrap();
+
+    let mut pedido = consulta("base local");
+    assert_eq!(buscar(&estado, pedido.clone()).unwrap().lines().count(), 2);
+    pedido.tipo = Some(TipoDoc::Idea);
+    let solo_ideas = buscar(&estado, pedido.clone()).unwrap();
+    assert_eq!(solo_ideas.lines().count(), 1, "{solo_ideas}");
+    assert!(solo_ideas.starts_with("I-1111aaaa · idea · "), "{solo_ideas}");
+    pedido.tipo = Some(TipoDoc::Decision);
+    let solo_decisiones = buscar(&estado, pedido.clone()).unwrap();
+    assert!(solo_decisiones.starts_with("D-0000abcd · decisión · "), "{solo_decisiones}");
+    pedido.texto = "turnos".into();
+    pedido.tipo = Some(TipoDoc::Componente);
+    let solo_componentes = buscar(&estado, pedido).unwrap();
+    assert!(solo_componentes.starts_with("COMP:atlas:motor · componente · "), "{solo_componentes}");
+}
+
+fn configuracion(raiz: &Path) -> Config {
+    Config {
+        servidor: ConfigServidor { direccion: "127.0.0.1:8090".into(), token_env: None },
+        rutas: ConfigRutas { datos: "datos".into() },
+        vigilante: ConfigVigilante {
+            intervalo_conversaciones_seg: 60,
+            intervalo_documentos_min: 360,
+            dias_codex: 3,
+        },
+        fuentes: ConfigFuentes {
+            claude_code: raiz.join("fuentes/claude").to_string_lossy().into_owned(),
+            codex: raiz.join("fuentes/codex").to_string_lossy().into_owned(),
+            opencode: None,
+            antigravity: None,
+        },
+        exclusiones: ConfigExclusiones { patrones: Vec::new(), patrones_pruebas: Vec::new() },
+        escriba: None,
+    }
+}
+
+/// Una aplicación completa (biblioteca, índice y vigilante) con el proyecto `atlas` registrado.
+fn aplicacion(raiz: &Path) -> App {
+    let carpeta = raiz.join("datos/biblioteca").join(PROYECTO);
+    fs::create_dir_all(&carpeta).unwrap();
+    fs::write(carpeta.join("proyecto.toml"), format!("nombre = \"Atlas\"\nslug = \"{PROYECTO}\"\n")).unwrap();
+    app::armar(
+        &configuracion(raiz),
+        raiz,
+        &raiz.join("hogar-falso"),
+        Arc::new(ProveedorFijo::nuevo(Vec::new())),
+    )
+    .unwrap()
+}
+
+/// Base del criterio 3 de la sección 6: el índice se reconstruye por completo desde los Markdown.
+#[test]
+fn reindexar_recupera_ideas_decisiones_y_componentes() {
+    let temporal = TempDir::new().unwrap();
+    let aplicacion = aplicacion(temporal.path());
+    guardar_e_indexar_los_tres_tipos(&aplicacion.estado);
+    let indice = &aplicacion.estado.indice;
+    indice.borrar_todo().unwrap();
+    for id in ["I-0000abcd", "D-0000abcd", "COMP:atlas:motor"] {
+        assert!(indice.obtener(id).unwrap().is_none(), "{id} debería haberse borrado");
+    }
+
+    let cantidad = app::reindexar(&aplicacion).unwrap();
+
+    assert_eq!(cantidad, 3);
+    for (id, tipo, fragmento) in [
+        ("I-0000abcd", TipoDoc::Idea, "Estado: a medias"),
+        ("D-0000abcd", TipoDoc::Decision, "Estado: vigente"),
+        ("COMP:atlas:motor", TipoDoc::Componente, "El motor decide los turnos."),
+    ] {
+        let documento = indice.obtener(id).unwrap().unwrap_or_else(|| panic!("falta {id}"));
+        assert_eq!(documento.tipo, tipo);
+        assert!(documento.cuerpo.contains(fragmento), "{id}: {}", documento.cuerpo);
+        let mut pedido = consulta(fragmento.trim_start_matches("Estado: "));
+        pedido.tipo = Some(tipo);
+        assert!(buscar(&aplicacion.estado, pedido).unwrap().contains(id), "{id}");
+        assert!(leer(&aplicacion.estado, id, "completo").unwrap().contains(fragmento));
+    }
+}
+
+#[test]
+fn borrar_documento_quita_el_texto_y_el_historial_de_archivos() {
+    let (_temporal, estado) = entorno(None);
+    guardar_e_indexar_los_tres_tipos(&estado);
+    let acta = guardar_acta_del_dia(&estado, 5, "Trabajo", "", "");
+    let cambio = Cambio {
+        archivos: vec![ArchivoTocado { ruta: "src/lib.rs".into(), fuente: FuenteArchivo::Git }],
+        ..cambio_de(&acta, "Cambio con archivos", &["commit:abc1234"])
+    };
+    estado.indice.indexar(&doc_de_cambio(&cambio, "Texto.")).unwrap();
+    estado
+        .indice
+        .registrar_archivos(&cambio.id, PROYECTO, &cambio.archivos, "2026-12-05T12:00:00Z")
+        .unwrap();
+    assert_eq!(estado.indice.historial_archivo(PROYECTO, "src/lib.rs").unwrap().len(), 1);
+
+    estado.indice.borrar_documento(&cambio.id).unwrap();
+    estado.indice.borrar_documento("I-0000abcd").unwrap();
+    estado.indice.borrar_documento("I-no-existe").unwrap();
+
+    assert!(estado.indice.obtener(&cambio.id).unwrap().is_none());
+    assert!(estado.indice.obtener("I-0000abcd").unwrap().is_none());
+    assert!(estado.indice.historial_archivo(PROYECTO, "src/lib.rs").unwrap().is_empty());
+    assert!(buscar(&estado, consulta("consulta")).unwrap().starts_with("No encontré"));
+    // Los demás documentos siguen en su sitio.
+    assert!(estado.indice.obtener("D-0000abcd").unwrap().is_some());
+    assert!(buscar(&estado, consulta("sqlite")).unwrap().starts_with("D-0000abcd"));
+}
+
+/// Una idea `a_medias` cuya fecha de actualización es el día indicado de diciembre de 2026.
+fn idea_a_medias(numero: u32, dia: u32) -> Idea {
+    let fecha = Utc.with_ymd_and_hms(2026, 12, dia, 12, 0, 0).unwrap();
+    Idea {
+        id: format!("I-0000a00{numero}"),
+        titulo: format!("Idea número {numero}"),
+        fecha,
+        actualizada: fecha,
+        ..idea_de_prueba()
+    }
+}
+
+fn guardar_idea_de_prueba(estado: &Estado, idea: &Idea) {
+    estado.biblioteca.guardar_idea(idea, "Texto de la idea.", "reconstructor").unwrap();
+    estado.indice.indexar(&doc_de_idea(idea, "Texto de la idea.")).unwrap();
+}
+
+fn guardar_pagina_de_prueba(estado: &Estado, componente: &str) {
+    let pagina = PaginaComponente { componente: componente.into(), ..pagina_de_prueba() };
+    estado.biblioteca.guardar_componente(&pagina, "Página del componente.", "reconstructor").unwrap();
+}
+
+#[test]
+fn donde_quedamos_muestra_ideas_a_medias_y_componentes() {
+    let (_temporal, estado) = entorno(None);
+    // Cuatro ideas a medias: solo entran las tres de `actualizada` más reciente.
+    for (numero, dia) in [(1, 1), (2, 2), (3, 3), (4, 4)] {
+        guardar_idea_de_prueba(&estado, &idea_a_medias(numero, dia));
+    }
+    // Una idea hecha, la más reciente de todas, no es "a medias" y no debe aparecer.
+    guardar_idea_de_prueba(&estado, &Idea {
+        id: "I-0000ffff".into(),
+        titulo: "Idea ya terminada".into(),
+        estado: EstadoIdea::Hecha,
+        actualizada: Utc.with_ymd_and_hms(2026, 12, 9, 12, 0, 0).unwrap(),
+        ..idea_de_prueba()
+    });
+    guardar_pagina_de_prueba(&estado, "motor");
+    guardar_pagina_de_prueba(&estado, "indice");
+    // Un cambio reconstruido y otro que viene de un acta: solo el primero lleva la marca.
+    let acta_vieja = guardar_acta_del_dia(&estado, 5, "Trabajo reconstruido", "", "");
+    let reconstruido = Cambio { origen: Origen::Reconstruido, ..cambio_de(&acta_vieja, "Cambio reconstruido", &["commit:abc1234"]) };
+    estado.biblioteca.guardar_cambio(&reconstruido, "Detalle", "escriba").unwrap();
+    let acta_nueva = guardar_acta_del_dia(&estado, 6, "Trabajo normal", "", "");
+    let normal = cambio_de(&acta_nueva, "Cambio normal", &["acta:A-1"]);
+    estado.biblioteca.guardar_cambio(&normal, "Detalle", "escriba").unwrap();
+
+    let salida = donde_quedamos(&estado, PROYECTO).unwrap();
+
+    assert!(salida.chars().count() <= 6000, "mide {}", salida.chars().count());
+    let ideas = seccion(&salida, "Ideas a medias");
+    let lineas: Vec<_> = ideas.lines().filter(|linea| linea.starts_with("- ")).collect();
+    assert_eq!(lineas.len(), 3, "{ideas}");
+    for (linea, numero) in lineas.iter().zip([4, 3, 2]) {
+        assert!(linea.starts_with(&format!("- I-0000a00{numero} · Idea número {numero}")), "{linea}");
+        assert!(linea.ends_with(" (reconstruido)"), "{linea}");
+    }
+    assert!(!salida.contains("I-0000a001"), "la idea más antigua no cabe:\n{salida}");
+    assert!(!salida.contains("I-0000ffff"), "una idea hecha no es 'a medias':\n{salida}");
+    assert!(
+        salida.lines().any(|linea| linea == "Componentes: indice, motor (leer COMP:atlas:<c>)"),
+        "{salida}",
+    );
+    let cambios = seccion(&salida, "Últimos cambios");
+    let con_marca: Vec<_> = cambios.lines().filter(|linea| linea.contains("(reconstruido)")).collect();
+    assert_eq!(con_marca.len(), 1, "{cambios}");
+    assert!(con_marca[0].starts_with(&format!("- {} · ", reconstruido.id)), "{}", con_marca[0]);
+    assert!(!cambios.lines().any(|linea| linea.contains(&normal.id) && linea.contains("(reconstruido)")));
+}
+
+#[test]
+fn donde_quedamos_sin_ideas_a_medias_ni_componentes_no_agrega_secciones() {
+    let (_temporal, estado) = entorno(None);
+    guardar_idea_de_prueba(&estado, &Idea { estado: EstadoIdea::Abandonada, ..idea_a_medias(1, 1) });
+    guardar_acta_del_dia(&estado, 5, "Trabajo", "", "");
+
+    let salida = donde_quedamos(&estado, PROYECTO).unwrap();
+
+    assert!(!salida.contains("Ideas a medias"), "{salida}");
+    assert!(!salida.contains("Componentes:"), "{salida}");
+    assert!(!salida.contains("(reconstruido)"), "{salida}");
+}
+
+#[test]
+fn donde_quedamos_con_ideas_y_componentes_sigue_dentro_del_tope() {
+    let (_temporal, estado) = entorno(None);
+    let ficha = format!("# Atlas\n\n{}", "Avance del proyecto.\n\n".repeat(350));
+    estado.biblioteca.guardar_ficha(PROYECTO, &ficha, "escriba").unwrap();
+    for dia in 1..=9 {
+        let mut acta = acta_del_dia(dia, "Detalle libre", "", "");
+        acta.por_que = "motivo del cambio ".repeat(25);
+        let titulo = format!("Cambio del día {dia} {}", "á".repeat(103));
+        guardar_cambio_r8(&estado, acta, &titulo, true);
+    }
+    for (numero, dia) in [(1, 1), (2, 2), (3, 3), (4, 4)] {
+        let idea = Idea { titulo: format!("Idea {numero} {}", "larga ".repeat(80)), ..idea_a_medias(numero, dia) };
+        guardar_idea_de_prueba(&estado, &idea);
+    }
+    for numero in 0..60 {
+        guardar_pagina_de_prueba(&estado, &format!("componente-con-nombre-largo-{numero:02}"));
+    }
+
+    let salida = donde_quedamos(&estado, PROYECTO).unwrap();
+
+    assert!(salida.chars().count() <= 6000, "mide {}", salida.chars().count());
+    for titulo in ["Pendiente", "Avisos"] {
+        assert!(salida.contains(&format!("## {titulo}\n")), "falta {titulo}:\n{salida}");
+    }
+    let ideas = seccion(&salida, "Ideas a medias");
+    assert_eq!(ideas.lines().filter(|linea| linea.starts_with("- ")).count(), 3, "{ideas}");
+    assert!(ideas.lines().filter(|linea| linea.starts_with("- ")).all(|linea| linea.chars().count() <= 200), "{ideas}");
+    let componentes = salida.lines().find(|linea| linea.starts_with("Componentes: ")).unwrap();
+    assert!(componentes.chars().count() <= 480, "{componentes}");
+    assert!(componentes.contains(", … (leer COMP:atlas:<c>)"), "{componentes}");
 }

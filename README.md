@@ -55,7 +55,8 @@ layer on top of each repository's own docs, and never writes into the repositori
    under about 1,500 tokens, it gets:
    - the project's card;
    - the last changes: who made them, what, why, where, and what was tested;
-   - what is still pending, the half-finished ideas, and any warnings.
+   - what is still pending, the latest half-finished ideas, and any warnings;
+   - which components have a page of their own, readable with `leer`.
 2. **At the end of a session**, the agent calls `registrar_acta` to file a **session record**: what it did,
    why, how it verified it, and what is pending. The record shows up immediately as "pending processing".
 3. **In the background**, the **watcher** keeps a filtered copy of every agent conversation and re-reads the
@@ -66,7 +67,10 @@ layer on top of each repository's own docs, and never writes into the repositori
    - a validator (the "notary") rejects entries with uncited claims;
    - the change entry keeps the difference between *verified* test runs, found in the conversation, and
      *declared* ones, which the agent only claimed.
-5. **A local web page** shows each project's timeline, entries, conversations and search.
+5. **A local web page** shows each project's timeline, entries, conversations and search. It also shows the
+   ideas board, the decisions and the component pages, and lets a person change an idea's state or mark an
+   idea or the project card as reviewed. Those are the only writes the page makes, and each one only accepts a
+   form sent from the page itself.
 
 The next agent, whatever tool it runs in, reads all of this through the same MCP tools.
 
@@ -107,10 +111,10 @@ The tool names are in Spanish (see [A note on language](#a-note-on-language)).
 | Tool | What it does |
 | --- | --- |
 | `proyectos` | Lists the registered projects with the first line of each card. |
-| `donde_quedamos(proyecto)` | "Where we left off". Returns the card, the last changes (who, what, why, where, what was tested), pending items, ideas and warnings, under a fixed size budget. |
+| `donde_quedamos(proyecto)` | "Where we left off". Returns the card, the components that have a page, the last changes (who, what, why, where, what was tested), pending items, ideas (from recent sessions, plus the latest half-finished ones) and warnings, under a fixed size budget. Entries that were rebuilt from history are marked `(reconstruido)`. |
 | `registrar_acta(...)` | Files a session record: `proyecto`, `modelo`, `carpeta`, `que_hice`, `por_que`, `verificacion`, `pendiente`, and optionally `archivos`, `ideas` and `sesion`. The record is secret-filtered and queued for the scribe. |
 | `buscar(consulta, ...)` | Keyword search over session records, change entries, cards, conversations and documents. |
-| `leer(id_o_ruta, nivel)` | Reads an entry as a summary, in full, or with its sources. Takes ids such as `C-…`, `A-…`, `FICHA:<slug>`, `conv:<tool>:<session>#m<n>` and `doc:<path>`. |
+| `leer(id_o_ruta, nivel)` | Reads an entry as a summary, in full, or with its sources. Takes ids such as `C-…`, `A-…`, `I-…` (idea), `D-…` (decision), `COMP:<slug>:<component>`, `FICHA:<slug>`, `conv:<tool>:<session>#m<n>` and `doc:<path>`. |
 | `historial_archivo(proyecto, ruta)` | The change history of one file of a project. |
 
 ### Main pieces
@@ -313,9 +317,117 @@ Then build the project's card and start the server:
 | --- | --- |
 | `alejandria servir` | Starts the library, the HTTP server (MCP + web), the watcher and the scribe. |
 | `alejandria estado` | Shows the scribe's queue, errors, jobs waiting for the provider, and today's usage. |
-| `alejandria reintentar <id>` / `--todos` | Reopens failed scribe jobs. |
+| `alejandria reintentar <id>` / `--todos` | Reopens failed scribe jobs. `<id>` is a session record id, a reconstruction objective (`L0003`, `componente:api`) or a job number. |
 | `alejandria ficha <slug>` | Regenerates a project's card. |
 | `alejandria reindexar` | Rebuilds the index from the library. |
+| `alejandria importar` | Copies every past conversation in the project locations (all Codex sessions, including compressed and archived ones), not only recent ones. |
+| `alejandria reconstruir <slug> --estimar` | Plans the reconstruction of a project's history and prints its estimated token cost. Nothing is sent to a model. |
+| `alejandria reconstruir <slug> --aprobar <tokens>` | Approves the reconstruction with a token budget. |
+| `alejandria reconstruir <slug>` | Prints the progress of an approved reconstruction. |
+
+### Rebuilding a project's history
+
+A project that existed before Alejandría has no session records. `reconstruir` rebuilds its history from what
+is already there: the project's indexed documents, the copied conversations and the commits of every `git`
+location. First, estimate the cost:
+
+```powershell
+.\target\release\alejandria.exe reconstruir my-project --estimar
+```
+
+```text
+Fuentes: 412 (documentos 120, conversaciones 290, commits 2)
+Lotes: 3
+Caracteres: 410000
+Tokens estimados: entrada 161399, salida 21905, total 183304
+```
+
+The estimate lists the sources (documents, conversations and commits), splits them into batches of up to
+180,000 characters and assumes about 3.5 characters per token, plus a margin for retries. Each source is
+measured as the text that will be sent, headers included, and each model call adds its fixed instructions
+(and, when reading a batch, the project's component list). Documents are cut at 30,000 characters, and a
+document that appears in several locations (a checkout and its worktrees, for example) counts once. The same goes for git history: a checkout and its worktrees share one history, which is
+read once. Long conversations and long histories are split between messages or commits, never inside one. The
+plan is saved in `datos/reconstruccion/<slug>/plan.json`. Estimating again replaces it, until it is approved
+with `--aprobar <tokens>`.
+
+An optional `[reconstruccion]` table in `proyecto.toml` tunes what goes in. Patterns are globs relative to each
+location:
+
+```toml
+[reconstruccion]
+investigacion = ["docs/research/**"]  # research notes: only their first 4,000 characters go in
+excluir = ["docs/generated/**"]       # documents left out of the reconstruction
+excluir_sesiones = ["<session id>"]   # conversations left out, by session id
+zips = ["handoffs/**/*.zip"]          # the watcher also indexes the .md and .txt files inside these zips
+```
+
+Zips are read with Windows' own `tar.exe`, without extracting anything to disk. Their members go through the
+same secret filter and exclusions as any other document.
+
+### Running a reconstruction
+
+The reconstruction runs as scribe jobs, one at a time, so **`alejandria servir` must be running** for it to
+make progress. The `reconstruir` commands only plan, approve and report; they can run while the server is up.
+
+1. Bring the library up to date. `alejandria importar` copies every past conversation of the project's
+   locations, and `alejandria reindexar` rebuilds the index, documents and zip members included. A source that
+   is not in the library or the index when you estimate is not in the plan.
+2. Estimate: `alejandria reconstruir my-project --estimar`. You can estimate again as often as you like until
+   you approve.
+3. Approve: `alejandria reconstruir my-project --aprobar 6000000`. The number is the **total** budget of the
+   reconstruction, counted from the first approval and including failed attempts. Approving again replaces
+   the total; it does not add to it. To give 2M more tokens after spending 6M, approve `8000000`.
+4. Leave `alejandria servir` running. The scribe reads every batch first, then assembles the project in
+   phases: component pages, the card, the timeline month by month, and ideas and decisions. Session records
+   and cards go ahead of reconstruction jobs in the queue.
+
+To follow the progress, run `alejandria reconstruir my-project`, or `alejandria estado`, which also counts the
+pending and failed jobs, shows today's usage and prints one progress line per reconstruction:
+
+```text
+Reconstrucción my-project: lectura 2/3 lotes, armado 0/0 objetivos, tokens 412000 de 6000000
+```
+
+The line counts the batches read (`lectura`), the assembly objectives done out of those queued so far
+(`armado`; each phase's objectives are known when the phase starts) and the tokens used out of the budget.
+When everything is done it says `Reconstrucción my-project: terminada`.
+
+**If something fails:**
+
+- A failed job retries on its own, after 1, 5, 15, 60 and 60 minutes. A response that fails validation (each
+  attempt already includes one correction) is retried only once.
+- A job whose model response still fails validation after its retry leaves its objective **omitted**: the plan
+  moves on without it, and the progress line lists it, for example `omitidos: 1 lote (L0003). Para
+  reintentarlos: alejandria reintentar <id>`. Retry it with `alejandria reintentar L0003`, or reopen every
+  failed job with `alejandria reintentar --todos`. A retried assembly objective rebuilds its page. A retried
+  batch only reaches the pages assembled after it is read, so retry omitted batches before the assembly is far
+  along; once the plan has finished, a retried batch stores its facts but nothing assembles them.
+- Any other error that repeats until the retries run out (the provider is down, the CLI session has expired, a
+  timeout) is **not** omitted: it stops the plan, because skipping objectives for a cause that is not the
+  model's response would empty the whole run. The progress line says so, for example `; detenida por 2
+  trabajos en error: alejandria reintentar --todos`. Fix the cause, then run `alejandria reintentar --todos`:
+  the stopped jobs go back to the queue and the plan carries on from there.
+- When the budget runs out (the progress line shows the tokens used reaching the budget), the remaining jobs
+  stop with the error `Se alcanzó el presupuesto aprobado de la reconstrucción.` They are not omitted: the
+  plan waits. Approve a larger total with `--aprobar` and the stopped jobs start again.
+- If the server stops halfway, start it again. Interrupted jobs go back to the queue, and at startup and every
+  10 minutes the server queues whatever an approved plan is missing.
+
+**Daily cap.** Reconstruction usage counts against `tope_tokens_diario` in the `[escriba]` table. When the
+day's usage reaches the cap, the scribe takes no more jobs of any kind until midnight (local time), so session
+records written in the meantime can wait until the next day. With a budget of 6M tokens and a cap of 2M, a
+reconstruction takes at least three days.
+
+**While a plan is not finished:**
+
+- Don't change ideas in the web UI (their state or the reviewed mark). A reconstruction objective that is
+  retried rewrites the ideas and decisions of its group: it overwrites those changes and removes the entries
+  its new answer does not bring.
+- Don't run `alejandria reindexar`: it empties the index and fills it again, and a batch read in the meantime
+  skips the documents that are not back yet (`fuente no disponible`).
+- Don't run `alejandria ficha`: the reconstruction writes the project's card in one of its phases, and one
+  would overwrite the other.
 
 ### Connect your agents
 
@@ -361,6 +473,8 @@ being considered. A short glossary:
 | vigilante | watcher |
 | biblioteca | library |
 | ubicación | location: a checkout, worktree or folder of a project |
+| reconstrucción | rebuilding a project's history from its documents, conversations and commits |
+| lote | batch of sources read together |
 | donde_quedamos | "where we left off" |
 
 ## License

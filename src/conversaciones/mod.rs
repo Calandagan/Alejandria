@@ -1,19 +1,34 @@
+pub mod antigravity;
 pub mod claude_code;
 pub mod codex;
+pub mod opencode;
 
+pub use antigravity::{LectorAntigravity, espacio_de_trabajo};
 pub use claude_code::{LectorClaudeCode, codificar_carpeta_claude};
-pub use codex::LectorCodex;
+pub use codex::{LectorCodex, cwd_de_sesion_codex};
+pub use opencode::LectorOpenCode;
+
+/// Las herramientas de las copias, con la cadena con que cada lector las guarda.
+pub const HERRAMIENTAS: [&str; 4] = [
+    claude_code::HERRAMIENTA,
+    codex::HERRAMIENTA,
+    opencode::HERRAMIENTA,
+    antigravity::HERRAMIENTA,
+];
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::fs::{self, DirEntry, File};
-use std::io::{self, BufRead, BufReader, Write as _};
+use std::io::{self, BufRead, BufReader, Read, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
+use std::time::UNIX_EPOCH;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 use chrono::{DateTime, SecondsFormat, Utc};
 use regex::{Regex, RegexSet};
+use rusqlite::{Connection, OpenFlags};
+use ruzstd::decoding::{FrameDecoder, StreamingDecoder};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -76,7 +91,37 @@ pub struct Conversacion {
 pub trait Lector: Send + Sync {
     fn herramienta(&self) -> &'static str;
     fn candidatos(&self, ubicaciones: &[String]) -> Result<Vec<PathBuf>>;
+    /// Todos los archivos de las ubicaciones, sin el límite de antigüedad de `candidatos`.
+    fn candidatos_historicos(&self, ubicaciones: &[String]) -> Result<Vec<PathBuf>> {
+        self.candidatos(ubicaciones)
+    }
+    /// Firma con que el vigilante reconoce que un candidato no cambió: fecha de modificación en
+    /// nanosegundos y tamaño. `None` si el candidato no existe o no es un archivo.
+    fn firma(&self, candidato: &Path) -> Result<Option<(i64, i64)>> {
+        firma_de_archivo(candidato)
+    }
     fn leer(&self, archivo: &Path, pruebas: &RegexSet) -> Result<Option<Conversacion>>;
+}
+
+/// Fecha de modificación (ns desde la época) y tamaño de un archivo. Devuelve `None` si la ruta
+/// no existe, es un enlace o no es un archivo: los enlaces no se siguen.
+pub fn firma_de_archivo(ruta: &Path) -> Result<Option<(i64, i64)>> {
+    let metadata = match fs::symlink_metadata(ruta) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).with_context(|| format!("consultar {}", ruta.display())),
+    };
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Ok(None);
+    }
+    let modificado = metadata.modified().context("leer fecha de modificación")?;
+    let nanos = modificado
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let nanos = i64::try_from(nanos).unwrap_or(i64::MAX);
+    let tamano = i64::try_from(metadata.len()).map_err(|_| anyhow!("tamaño de archivo fuera de rango"))?;
+    Ok(Some((nanos, tamano)))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -297,9 +342,86 @@ fn archivos_con_extension(dir: &Path, extension: &str) -> Result<Vec<PathBuf>> {
     Ok(archivos)
 }
 
-fn leer_lineas(archivo: &Path, mut procesar: impl FnMut(Value)) -> Result<()> {
+/// Abre la base SQLite de otra herramienta en solo lectura con una URI `immutable=1`: no toma
+/// bloqueos ni crea `-wal`, `-shm` o `-journal` junto a ella. Lo que la herramienta aún no pasó
+/// del WAL a la base principal no se ve; aparece en una pasada posterior. `herramienta` solo
+/// nombra el origen en el mensaje de error.
+fn abrir_base(base: &Path, herramienta: &str) -> Result<Connection> {
+    let mut uri = String::from("file:///");
+    for caracter in base.to_string_lossy().replace('\\', "/").chars() {
+        match caracter {
+            '%' => uri.push_str("%25"),
+            ' ' => uri.push_str("%20"),
+            '?' => uri.push_str("%3F"),
+            '#' => uri.push_str("%23"),
+            otro => uri.push(otro),
+        }
+    }
+    uri.push_str("?mode=ro&immutable=1");
+    Connection::open_with_flags(
+        &uri,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+    )
+    .with_context(|| format!("abrir la base de {herramienta} {}", base.display()))
+}
+
+/// Abre un archivo de líneas. Si el nombre termina en `.zst`, lo decodifica en streaming (todos
+/// los marcos concatenados); si no, lo lee tal cual.
+pub fn abrir_lineas(archivo: &Path) -> Result<Box<dyn BufRead>> {
     let origen = File::open(archivo).with_context(|| format!("abrir {}", archivo.display()))?;
-    let mut lector = BufReader::new(origen);
+    let origen = BufReader::new(origen);
+    let comprimido = archivo
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("zst"));
+    if !comprimido {
+        return Ok(Box::new(origen));
+    }
+    let lector = LectorZst::nuevo(origen)
+        .with_context(|| format!("decodificar {}", archivo.display()))?;
+    Ok(Box::new(BufReader::new(lector)))
+}
+
+type Marco = StreamingDecoder<BufReader<File>, FrameDecoder>;
+
+/// Flujo de un archivo zstd con uno o varios marcos concatenados. `StreamingDecoder` lee un solo
+/// marco: al terminarlo se recupera el lector interno y, si quedan bytes, se abre el siguiente.
+struct LectorZst {
+    marco: Option<Marco>,
+}
+
+impl LectorZst {
+    fn nuevo(origen: BufReader<File>) -> io::Result<Self> {
+        Ok(Self {
+            marco: Some(Marco::new(origen).map_err(io::Error::other)?),
+        })
+    }
+}
+
+impl Read for LectorZst {
+    fn read(&mut self, destino: &mut [u8]) -> io::Result<usize> {
+        loop {
+            let Some(marco) = self.marco.as_mut() else {
+                return Ok(0);
+            };
+            let leidos = marco.read(destino)?;
+            if leidos > 0 || destino.is_empty() {
+                return Ok(leidos);
+            }
+            // El marco terminó. Un EOF limpio en su borde cierra el flujo; lo que siga debe ser
+            // el encabezado de otro marco válido, o es un error.
+            if marco.get_mut().fill_buf()?.is_empty() {
+                self.marco = None;
+                return Ok(0);
+            }
+            if let Some(terminado) = self.marco.take() {
+                self.marco = Some(Marco::new(terminado.into_inner()).map_err(io::Error::other)?);
+            }
+        }
+    }
+}
+
+fn leer_lineas(archivo: &Path, mut procesar: impl FnMut(Value)) -> Result<()> {
+    let mut lector = abrir_lineas(archivo)?;
     let mut linea = Vec::new();
     while lector
         .read_until(b'\n', &mut linea)
@@ -897,10 +1019,9 @@ fn filtrar_contadores(filtro: &Filtro, contadores: &BTreeMap<String, u64>) -> BT
     filtrados
 }
 
+/// El nombre del archivo sin `.zst` y sin `.jsonl`.
 fn sesion_de_archivo(archivo: &Path) -> String {
-    archivo
-        .file_stem()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .into_owned()
+    let nombre = archivo.file_name().unwrap_or_default().to_string_lossy();
+    let nombre = nombre.strip_suffix(".zst").unwrap_or(&nombre);
+    nombre.strip_suffix(".jsonl").unwrap_or(nombre).to_owned()
 }

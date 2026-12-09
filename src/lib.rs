@@ -8,6 +8,7 @@ pub mod git;
 pub mod indice;
 pub mod modelo;
 pub mod proyectos;
+pub mod reconstruccion;
 pub mod secretos;
 pub mod servicio;
 pub mod vigilante;

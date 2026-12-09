@@ -1,0 +1,13 @@
+{% macro lista(fuentes) %}
+<ul>
+  {% for fuente in fuentes %}
+    <li>
+      {% if fuente.vinculada %}
+        <a href="{{ fuente.enlace }}">{{ fuente.texto }}</a>
+      {% else %}
+        <span class="texto">{{ fuente.texto }}</span>
+      {% endif %}
+    </li>
+  {% endfor %}
+</ul>
+{% endmacro %}

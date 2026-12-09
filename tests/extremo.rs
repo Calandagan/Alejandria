@@ -42,6 +42,8 @@ fn config(raiz: &Path) -> Config {
         fuentes: ConfigFuentes {
             claude_code: raiz.join("fuentes/claude").to_string_lossy().into_owned(),
             codex: raiz.join("fuentes/codex").to_string_lossy().into_owned(),
+            opencode: None,
+            antigravity: None,
         },
         exclusiones: ConfigExclusiones {
             patrones: Vec::new(),

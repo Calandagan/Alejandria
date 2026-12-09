@@ -58,6 +58,12 @@ pub struct ConfigVigilante {
 pub struct ConfigFuentes {
     pub claude_code: String,
     pub codex: String,
+    /// Base SQLite de OpenCode (`opencode.db`). Sin ella no se lee OpenCode.
+    #[serde(default)]
+    pub opencode: Option<String>,
+    /// Origen de Antigravity. Sin él no se lee Antigravity.
+    #[serde(default)]
+    pub antigravity: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]

@@ -351,7 +351,7 @@ fn recortar_mensaje(mensaje: &str, maximo: usize) -> String {
     format!("{ancla}\n{contenido}")
 }
 
-fn ruta_relativa(ubicacion: &str, base: &str, ruta: &str) -> Option<String> {
+pub(crate) fn ruta_relativa(ubicacion: &str, base: &str, ruta: &str) -> Option<String> {
     let ruta = PathBuf::from(ruta);
     let ruta = if ruta.is_absolute() {
         ruta

@@ -7,14 +7,16 @@ use std::time::{Duration, SystemTime};
 use std::thread;
 
 use alejandria::biblioteca::Biblioteca;
-use alejandria::documento::{parsear, serializar};
+use alejandria::documento::{huella, parsear, serializar};
 use alejandria::modelo::*;
 use alejandria::secretos::Filtro;
 use chrono::{TimeZone, Utc};
 use tempfile::TempDir;
 
 const PROYECTO: &str = "Proyecto con tilde á";
+const DEMO: &str = "demo";
 const CANARIO: &str = "ghp_CANARIOabcdefghijklmnopqrstuvwxyz0123";
+const AUTOR: &str = "reconstructor <reconstructor@alejandria.local>";
 
 fn biblioteca() -> (TempDir, Biblioteca) {
     let dir = TempDir::new().unwrap();
@@ -274,4 +276,291 @@ fn incorpora_una_ficha_preexistente_y_la_restaura_si_falla_git() {
     fs::remove_file(bloqueo).unwrap();
     b.guardar_ficha(PROYECTO, "Lista", "Ada").unwrap();
     assert_eq!(git(dir.path(), &["show", &format!("HEAD:{PROYECTO}/FICHA.md")]), "Lista");
+}
+
+fn idea() -> Idea {
+    let fecha = Utc.with_ymd_and_hms(2026, 12, 5, 15, 30, 12).unwrap();
+    Idea {
+        id: "I-0000abcd".into(), proyecto: DEMO.into(), titulo: "Cachear el índice".into(),
+        estado: EstadoIdea::AMedias, componentes: vec!["motor".into()], fecha, actualizada: fecha,
+        origen: Origen::Reconstruido, fuentes: vec!["conv:codex:s1#m3".into()], revisada: false,
+    }
+}
+
+fn decision() -> Decision {
+    let fecha = Utc.with_ymd_and_hms(2026, 12, 6, 9, 0, 0).unwrap();
+    Decision {
+        id: "D-0000abcd".into(), proyecto: DEMO.into(), titulo: "Usar SQLite".into(),
+        estado: EstadoDecision::Vigente, componentes: vec!["indice".into()], fecha, actualizada: fecha,
+        origen: Origen::Reconstruido, fuentes: vec!["commit:abc123".into()], revisada: true,
+    }
+}
+
+fn pagina() -> PaginaComponente {
+    PaginaComponente {
+        proyecto: DEMO.into(), componente: "motor".into(),
+        actualizada: Utc.with_ymd_and_hms(2026, 12, 6, 10, 0, 0).unwrap(),
+        origen: Origen::Reconstruido, fuentes: vec!["conv:codex:s1#m3".into()],
+        incorporados: vec!["C-20261206-090000-aaaa".into()],
+    }
+}
+
+#[test]
+fn idea_se_guarda_lee_y_lista() {
+    let (dir, b) = biblioteca();
+    b.guardar_idea(&idea(), "Guardar el resultado de cada consulta.", AUTOR).unwrap();
+
+    assert!(dir.path().join("demo/ideas/I-0000abcd.md").is_file());
+    assert_eq!(
+        b.leer_idea(DEMO, "I-0000abcd").unwrap(),
+        (idea(), "Guardar el resultado de cada consulta.".to_owned())
+    );
+    let ideas = b.listar_ideas(DEMO).unwrap();
+    assert_eq!(ideas.len(), 1);
+    assert_eq!(ideas[0].0.id, "I-0000abcd");
+    assert_eq!(git(dir.path(), &["log", "-1", "--format=%an <%ae>"]), AUTOR);
+    assert_eq!(git(dir.path(), &["rev-list", "--count", "HEAD"]), "1");
+    assert!(b.leer_idea(DEMO, "I-ffffffff").is_err());
+    assert!(b.listar_ideas("otro").unwrap().is_empty());
+}
+
+#[test]
+fn decision_se_guarda_lee_y_lista() {
+    let (dir, b) = biblioteca();
+    b.guardar_decision(&decision(), "Una sola base local.", AUTOR).unwrap();
+
+    assert!(dir.path().join("demo/decisiones/D-0000abcd.md").is_file());
+    assert_eq!(
+        b.leer_decision(DEMO, "D-0000abcd").unwrap(),
+        (decision(), "Una sola base local.".to_owned())
+    );
+    assert_eq!(b.listar_decisiones(DEMO).unwrap().len(), 1);
+    assert!(b.listar_ideas(DEMO).unwrap().is_empty());
+    assert_eq!(git(dir.path(), &["log", "-1", "--format=%an <%ae>"]), AUTOR);
+}
+
+#[test]
+fn componente_se_guarda_lee_y_lista() {
+    let (dir, b) = biblioteca();
+    assert_eq!(b.leer_componente(DEMO, "motor").unwrap(), None);
+    assert!(b.listar_componentes(DEMO).unwrap().is_empty());
+
+    b.guardar_componente(&pagina(), "El motor decide los turnos.", AUTOR).unwrap();
+
+    assert!(dir.path().join("demo/componentes/motor.md").is_file());
+    assert_eq!(
+        b.leer_componente(DEMO, "motor").unwrap(),
+        Some((pagina(), "El motor decide los turnos.".to_owned()))
+    );
+    assert_eq!(b.listar_componentes(DEMO).unwrap().len(), 1);
+    assert_eq!(git(dir.path(), &["log", "-1", "--format=%an <%ae>"]), AUTOR);
+}
+
+#[test]
+fn pagina_de_componente_sin_incorporados_los_lee_vacios() {
+    let (dir, b) = biblioteca();
+    let carpeta = dir.path().join("demo").join("componentes");
+    fs::create_dir_all(&carpeta).unwrap();
+    // Una página guardada antes de que existiera el campo `incorporados`.
+    fs::write(
+        carpeta.join("motor.md"),
+        "+++\nproyecto = \"demo\"\ncomponente = \"motor\"\nactualizada = \"2026-12-06T10:00:00Z\"\n\
+         origen = \"reconstruido\"\nfuentes = [\"conv:codex:s1#m3\"]\n+++\n\nEl motor decide los turnos.\n",
+    )
+    .unwrap();
+
+    let (leida, cuerpo) = b.leer_componente(DEMO, "motor").unwrap().unwrap();
+
+    assert!(leida.incorporados.is_empty());
+    assert_eq!(leida.fuentes, ["conv:codex:s1#m3"]);
+    assert_eq!(cuerpo, "El motor decide los turnos.");
+}
+
+#[test]
+fn nombre_de_componente_no_sale_de_su_carpeta() {
+    let (dir, b) = biblioteca();
+    for nombre in ["../fuera", "a/b", "a\\b", "a:b", "", ".git", "punto."] {
+        let mut p = pagina();
+        p.componente = nombre.into();
+        assert!(b.guardar_componente(&p, "x", AUTOR).is_err(), "{nombre:?}");
+        assert!(b.leer_componente(DEMO, nombre).is_err(), "{nombre:?}");
+    }
+    let mut i = idea();
+    i.id = "../I-0000abcd".into();
+    assert!(b.guardar_idea(&i, "x", AUTOR).is_err());
+    assert!(!dir.path().join("fuera.md").exists());
+    assert!(git(dir.path(), &["status", "--porcelain"]).is_empty());
+}
+
+#[test]
+fn estado_idea_se_serializa_en_snake_case() {
+    let texto = serializar(&idea(), "Cuerpo.").unwrap();
+    assert!(texto.contains("estado = \"a_medias\""), "{texto}");
+    assert_eq!(parsear::<Idea>(&texto).unwrap().0.estado, EstadoIdea::AMedias);
+    for (estado, nombre) in [
+        (EstadoIdea::Hecha, "hecha"), (EstadoIdea::Abandonada, "abandonada"),
+        (EstadoIdea::Enterrada, "enterrada"),
+    ] {
+        let mut i = idea();
+        i.estado = estado;
+        assert!(serializar(&i, "").unwrap().contains(&format!("estado = \"{nombre}\"")));
+    }
+    let texto = serializar(&decision(), "Cuerpo.").unwrap();
+    assert!(texto.contains("estado = \"vigente\""), "{texto}");
+}
+
+#[test]
+fn idea_sin_el_campo_revisada_se_lee_como_no_revisada() {
+    let (dir, b) = biblioteca();
+    b.guardar_idea(&idea(), "Cuerpo.", AUTOR).unwrap();
+    let ruta = dir.path().join("demo/ideas/I-0000abcd.md");
+    let texto = fs::read_to_string(&ruta).unwrap().replace("revisada = false\n", "");
+    assert!(!texto.contains("revisada"));
+    fs::write(&ruta, texto).unwrap();
+
+    assert!(!b.leer_idea(DEMO, "I-0000abcd").unwrap().0.revisada);
+}
+
+#[test]
+fn idea_pasa_por_el_filtro() {
+    let (dir, b) = biblioteca();
+    let mut i = idea();
+    i.titulo = format!("Probar con {CANARIO}");
+    b.guardar_idea(&i, &format!("El token era {CANARIO}."), AUTOR).unwrap();
+
+    let ruta = dir.path().join("demo/ideas/I-0000abcd.md");
+    let texto = fs::read_to_string(ruta).unwrap();
+    assert!(texto.contains("[secreto eliminado"), "{texto}");
+    assert!(!texto.contains("CANARIO"));
+    let en_git = git(dir.path(), &["show", "HEAD:demo/ideas/I-0000abcd.md"]);
+    assert!(en_git.contains("[secreto eliminado") && !en_git.contains("CANARIO"));
+    assert!(!git(dir.path(), &["log", "-p"]).contains("CANARIO"));
+    let leida = b.leer_idea(DEMO, "I-0000abcd").unwrap();
+    assert!(leida.1.contains("[secreto eliminado") && !leida.0.titulo.contains("CANARIO"));
+}
+
+#[test]
+fn decision_y_componente_pasan_por_el_filtro() {
+    let (dir, b) = biblioteca();
+    b.guardar_decision(&decision(), &format!("Clave: {CANARIO}"), AUTOR).unwrap();
+    b.guardar_componente(&pagina(), &format!("Clave: {CANARIO}"), AUTOR).unwrap();
+
+    assert!(!git(dir.path(), &["log", "-p"]).contains("CANARIO"));
+    assert!(b.leer_decision(DEMO, "D-0000abcd").unwrap().1.contains("[secreto eliminado"));
+    assert!(b.leer_componente(DEMO, "motor").unwrap().unwrap().1.contains("[secreto eliminado"));
+}
+
+#[test]
+fn autor_sin_correo_recibe_el_correo_de_agente() {
+    let (dir, b) = biblioteca();
+    b.guardar_idea(&idea(), "Cuerpo.", "reconstructor").unwrap();
+    assert_eq!(
+        git(dir.path(), &["log", "-1", "--format=%an <%ae>"]),
+        "reconstructor <agente@alejandria.local>"
+    );
+}
+
+#[test]
+fn borrar_cambio_hace_commit() {
+    let (dir, b) = biblioteca();
+    b.guardar_cambio(&cambio(), "Cuerpo correcto.", "escriba").unwrap();
+    let archivo = dir.path().join(PROYECTO).join("cambios/2026/12").join(format!("{}.md", cambio().id));
+    assert!(archivo.is_file());
+
+    b.borrar_cambio(PROYECTO, &cambio().id, AUTOR).unwrap();
+
+    assert!(!archivo.exists());
+    assert!(b.listar_cambios(PROYECTO).unwrap().is_empty());
+    assert_eq!(git(dir.path(), &["log", "-1", "--format=%an <%ae>"]), AUTOR);
+    assert_eq!(git(dir.path(), &["rev-list", "--count", "HEAD"]), "2");
+    assert!(git(dir.path(), &["status", "--porcelain"]).is_empty());
+    assert!(git(dir.path(), &["ls-files"]).is_empty());
+}
+
+#[test]
+fn borrar_idea_y_decision_hacen_commit() {
+    let (dir, b) = biblioteca();
+    b.guardar_idea(&idea(), "Una.", AUTOR).unwrap();
+    b.guardar_decision(&decision(), "Otra.", AUTOR).unwrap();
+
+    b.borrar_idea(DEMO, "I-0000abcd", "Ada <ada@local>").unwrap();
+
+    assert!(!dir.path().join("demo/ideas/I-0000abcd.md").exists());
+    assert!(b.listar_ideas(DEMO).unwrap().is_empty());
+    assert_eq!(b.listar_decisiones(DEMO).unwrap().len(), 1);
+    assert_eq!(git(dir.path(), &["log", "-1", "--format=%an <%ae>"]), "Ada <ada@local>");
+
+    b.borrar_decision(DEMO, "D-0000abcd", "Ada <ada@local>").unwrap();
+
+    assert!(b.listar_decisiones(DEMO).unwrap().is_empty());
+    assert_eq!(git(dir.path(), &["rev-list", "--count", "HEAD"]), "4");
+    assert!(git(dir.path(), &["status", "--porcelain"]).is_empty());
+}
+
+#[test]
+fn borrar_algo_que_no_existe_es_correcto_y_no_hace_commit() {
+    let (dir, b) = biblioteca();
+    b.guardar_idea(&idea(), "Una.", AUTOR).unwrap();
+
+    b.borrar_idea(DEMO, "I-ffffffff", AUTOR).unwrap();
+    b.borrar_decision(DEMO, "D-ffffffff", AUTOR).unwrap();
+    b.borrar_cambio(DEMO, "C-20261205-153012-ffff", AUTOR).unwrap();
+    b.borrar_idea("otro", "I-0000abcd", AUTOR).unwrap();
+
+    assert_eq!(git(dir.path(), &["rev-list", "--count", "HEAD"]), "1");
+    assert_eq!(b.listar_ideas(DEMO).unwrap().len(), 1);
+}
+
+#[test]
+fn borrar_respeta_el_indice_ajeno_y_se_revierte_si_falla_git() {
+    let (dir, b) = biblioteca();
+    b.guardar_idea(&idea(), "Una.", AUTOR).unwrap();
+    fs::write(dir.path().join("otra.txt"), "ajeno").unwrap();
+    git(dir.path(), &["add", "--", "otra.txt"]);
+    let bloqueo = dir.path().join(".git/HEAD.lock");
+    fs::write(&bloqueo, "").unwrap();
+
+    assert!(b.borrar_idea(DEMO, "I-0000abcd", AUTOR).is_err());
+
+    assert_eq!(b.leer_idea(DEMO, "I-0000abcd").unwrap().1, "Una.");
+    assert_eq!(git(dir.path(), &["diff", "--cached", "--name-only"]), "otra.txt");
+    assert!(git(dir.path(), &["status", "--porcelain"]).contains("otra.txt"));
+    assert!(!git(dir.path(), &["status", "--porcelain"]).contains("I-0000abcd"));
+    fs::remove_file(bloqueo).unwrap();
+    b.borrar_idea(DEMO, "I-0000abcd", AUTOR).unwrap();
+    assert!(!dir.path().join("demo/ideas/I-0000abcd.md").exists());
+    assert_eq!(git(dir.path(), &["diff", "--cached", "--name-only"]), "otra.txt");
+}
+
+#[test]
+fn revision_por_defecto_es_vacia() {
+    let (dir, b) = biblioteca();
+
+    assert_eq!(b.leer_revision(DEMO).unwrap().ficha_revisada_hash, None);
+    assert_eq!(b.leer_revision(DEMO).unwrap(), Revision::default());
+    assert!(!dir.path().join("demo/revision.toml").exists());
+}
+
+#[test]
+fn revision_se_guarda_y_se_lee() {
+    let (dir, b) = biblioteca();
+    let revision = Revision { ficha_revisada_hash: Some(huella("Ficha revisada")) };
+
+    b.guardar_revision(DEMO, &revision, AUTOR).unwrap();
+
+    assert!(dir.path().join("demo/revision.toml").is_file());
+    assert_eq!(b.leer_revision(DEMO).unwrap(), revision);
+    assert_eq!(git(dir.path(), &["log", "-1", "--format=%an <%ae>"]), AUTOR);
+    b.guardar_revision(DEMO, &Revision::default(), AUTOR).unwrap();
+    assert_eq!(b.leer_revision(DEMO).unwrap().ficha_revisada_hash, None);
+    assert_eq!(git(dir.path(), &["rev-list", "--count", "HEAD"]), "2");
+}
+
+#[test]
+fn huella_es_estable() {
+    assert_eq!(huella("abc"), "e71fa2190541574b");
+    assert_eq!(huella(""), "cbf29ce484222325");
+    assert_ne!(huella("abc"), huella("abd"));
+    // Los bytes UTF-8 cuentan: la huella no depende de la plataforma.
+    assert_eq!(huella("ñ").len(), 16);
 }

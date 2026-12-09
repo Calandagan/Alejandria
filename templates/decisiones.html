@@ -1,0 +1,28 @@
+{% extends "base.html" %}
+{% import "fuentes.html" as macros %}
+{% block contenido %}
+  <p><a href="/p/{{ slug }}">Volver al proyecto</a></p>
+  <h1>Decisiones de {{ nombre }}</h1>
+  <p>Lo que el proyecto decidió y lo que descartó, con las fuentes de cada decisión.</p>
+  {% for grupo in grupos %}
+    <section aria-labelledby="decisiones-{{ grupo.clave }}">
+      <h2 id="decisiones-{{ grupo.clave }}">{{ grupo.etiqueta }} ({{ grupo.decisiones.len() }})</h2>
+      {% if grupo.decisiones.is_empty() %}
+        <p>Ninguna decisión en este estado.</p>
+      {% else %}
+        {% for decision in grupo.decisiones %}
+          <article>
+            <h3 id="{{ decision.id }}">{{ decision.titulo }}</h3>
+            <p>{{ decision.id }} · <span class="estado">{{ decision.revision }}</span></p>
+            <p>Origen: {{ decision.origen }} · Componentes: {{ decision.componentes }} · Actualizada: {{ decision.actualizada }}</p>
+            <div class="cuerpo">{{ decision.cuerpo }}</div>
+            {% if !decision.fuentes.is_empty() %}
+              <p>Fuentes:</p>
+              {{ macros::lista(&decision.fuentes) }}
+            {% endif %}
+          </article>
+        {% endfor %}
+      {% endif %}
+    </section>
+  {% endfor %}
+{% endblock %}

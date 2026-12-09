@@ -1,0 +1,52 @@
+{% extends "base.html" %}
+{% import "fuentes.html" as macros %}
+{% block contenido %}
+  <p><a href="/p/{{ slug }}">Volver al proyecto</a> · <a href="/p/{{ slug }}/ideas">Volver al tablero de ideas</a></p>
+  <h1>{{ titulo }}</h1>
+  <p>Idea · {{ id }}</p>
+  <p>Estado actual: <span class="estado">{{ estado }}</span></p>
+  <p>Revisión: <span class="estado">{{ revision }}</span></p>
+  <p>Origen: {{ origen }}</p>
+  <p>Componentes: {{ componentes }}</p>
+  <p>Creada: {{ fecha }} · Actualizada: {{ actualizada }}</p>
+
+  <section aria-labelledby="texto-titulo">
+    <h2 id="texto-titulo">Descripción</h2>
+    <pre class="cuerpo">{{ cuerpo }}</pre>
+  </section>
+
+  <section aria-labelledby="cambiar-titulo">
+    <h2 id="cambiar-titulo">Cambiar el estado</h2>
+    <form method="post" action="/p/{{ slug }}/idea/{{ id }}/estado" class="formulario">
+      <label for="estado">Estado de la idea</label>
+      <select id="estado" name="estado">
+        {% for opcion in opciones %}
+          <option value="{{ opcion.valor }}"{% if opcion.actual %} selected{% endif %}>{{ opcion.etiqueta }}</option>
+        {% endfor %}
+      </select>
+      <button type="submit">Guardar el estado</button>
+    </form>
+  </section>
+
+  <section aria-labelledby="revisar-titulo">
+    <h2 id="revisar-titulo">Revisión de la idea</h2>
+    {% if revisada %}
+      <p>Una persona ya revisó esta idea.</p>
+    {% else %}
+      <p>Nadie ha revisado esta idea todavía.</p>
+      <form method="post" action="/p/{{ slug }}/idea/{{ id }}/revisada" class="formulario">
+        <input type="hidden" name="huella" value="{{ huella }}">
+        <button type="submit">Marcar como revisada</button>
+      </form>
+    {% endif %}
+  </section>
+
+  <section aria-labelledby="fuentes-titulo">
+    <h2 id="fuentes-titulo">Fuentes</h2>
+    {% if fuentes.is_empty() %}
+      <p>Sin fuentes registradas.</p>
+    {% else %}
+      {{ macros::lista(fuentes) }}
+    {% endif %}
+  </section>
+{% endblock %}
