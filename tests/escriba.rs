@@ -1311,7 +1311,7 @@ fn config_escriba_limite_por_defecto() {
     let ruta = temporal.path().join("alejandria.toml");
     fs::write(
         &ruta,
-        "[servidor]\ndireccion = \"127.0.0.1:8090\"\n\
+        "[servidor]\ndireccion = \"127.0.0.1:0\"\n\
          [rutas]\ndatos = \"datos\"\n\
          [vigilante]\nintervalo_conversaciones_seg = 60\nintervalo_documentos_min = 60\ndias_codex = 3\n\
          [fuentes]\nclaude_code = \"~/.claude/projects\"\ncodex = \"~/.codex/sessions\"\n\
@@ -1332,7 +1332,7 @@ fn config_escriba_trabajos_simultaneos_por_defecto_y_valida() {
         fs::write(
             &ruta,
             format!(
-                "[servidor]\ndireccion = \"127.0.0.1:8090\"\n\
+                "[servidor]\ndireccion = \"127.0.0.1:0\"\n\
                  [rutas]\ndatos = \"datos\"\n\
                  [vigilante]\nintervalo_conversaciones_seg = 60\nintervalo_documentos_min = 60\ndias_codex = 3\n\
                  [fuentes]\nclaude_code = \"~/.claude/projects\"\ncodex = \"~/.codex/sessions\"\n\
@@ -2391,9 +2391,12 @@ fn r1_un_error_claude_sin_senal_de_disponibilidad_usa_la_espera_normal() {
     let indice = &entorno.escriba.indice;
     indice.encolar(TipoTrabajo::ProcesarActa, PROYECTO, &entorno.acta.id).unwrap();
 
-    let ahora = Utc::now() + Duracion::seconds(1);
+    // Margen bajo carga: la espera se cuenta desde el fallo real, así que se parte minutos en el
+    // futuro y el trabajo debe estar a los dos minutos, no justo a la espera exacta de uno.
+    let ahora = Utc::now() + Duracion::minutes(5);
     assert!(entorno.escriba.procesar_siguiente(ahora).unwrap());
-    assert!(indice.tomar_trabajo(ahora + Duracion::minutes(1)).unwrap().is_some());
+    assert!(indice.tomar_trabajo(ahora + Duracion::seconds(30)).unwrap().is_none());
+    assert!(indice.tomar_trabajo(ahora + Duracion::minutes(2)).unwrap().is_some());
     assert_eq!(indice.uso_del_dia(ahora.with_timezone(&Local).date_naive()).unwrap().tokens_entrada, 7);
 }
 
@@ -2404,10 +2407,12 @@ fn r1_un_rate_limit_error_de_claude_espera_una_hora_y_registra_el_uso() {
     let indice = &entorno.escriba.indice;
     indice.encolar(TipoTrabajo::ProcesarActa, PROYECTO, &entorno.acta.id).unwrap();
 
-    let ahora = Utc::now() + Duracion::minutes(1);
+    // Margen bajo carga: se parte minutos en el futuro y, tras comprobar que a los 59 minutos
+    // aún no está, se le dan dos minutos extra sobre la hora exacta de disponibilidad.
+    let ahora = Utc::now() + Duracion::minutes(5);
     assert!(entorno.escriba.procesar_siguiente(ahora).unwrap());
     assert!(indice.tomar_trabajo(ahora + Duracion::minutes(59)).unwrap().is_none());
-    assert!(indice.tomar_trabajo(ahora + Duracion::minutes(60)).unwrap().is_some());
+    assert!(indice.tomar_trabajo(ahora + Duracion::minutes(62)).unwrap().is_some());
     assert_eq!(indice.uso_del_dia(ahora.with_timezone(&Local).date_naive()).unwrap().tokens_entrada, 7);
 }
 

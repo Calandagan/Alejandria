@@ -28,7 +28,7 @@ fn fixture(nombre: &str) -> PathBuf {
 fn config(datos: &Path, patrones: Vec<String>) -> Config {
     Config {
         servidor: ConfigServidor {
-            direccion: "127.0.0.1:8090".to_owned(),
+            direccion: "127.0.0.1:0".to_owned(),
             token_env: None,
         },
         rutas: ConfigRutas {

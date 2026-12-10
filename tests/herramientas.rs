@@ -1805,7 +1805,7 @@ fn buscar_filtra_por_tipo_idea() {
 
 fn configuracion(raiz: &Path) -> Config {
     Config {
-        servidor: ConfigServidor { direccion: "127.0.0.1:8090".into(), token_env: None },
+        servidor: ConfigServidor { direccion: "127.0.0.1:0".into(), token_env: None },
         rutas: ConfigRutas { datos: "datos".into() },
         vigilante: ConfigVigilante {
             intervalo_conversaciones_seg: 60,

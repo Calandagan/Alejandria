@@ -27,10 +27,23 @@ use tower::ServiceExt;
 const RESPUESTA_ESCRIBA: &str =
     r#"{"titulo":"Cambio aislado","cuerpo":"Cambio documentado (deducción).","componentes":[]}"#;
 
+/// Un puerto libre elegido al momento (el sistema asigna uno al escuchar en el 0): las pruebas
+/// nunca usan el puerto del servidor real, que puede estar encendido todo el tiempo.
+fn puerto_libre() -> u16 {
+    let oyente = TcpListener::bind("127.0.0.1:0").unwrap();
+    oyente.local_addr().unwrap().port()
+}
+
+/// Un puerto distinto del dado, para los casos de «otro puerto»: usar uno fijo podría coincidir
+/// con el puerto libre elegido justo en esa prueba.
+fn puerto_distinto(puerto: u16) -> u16 {
+    puerto.wrapping_add(1).max(1)
+}
+
 fn config(raiz: &Path) -> Config {
     Config {
         servidor: ConfigServidor {
-            direccion: "127.0.0.1:8090".into(),
+            direccion: "127.0.0.1:0".into(),
             token_env: None,
         },
         rutas: ConfigRutas { datos: "datos".into() },
@@ -382,15 +395,16 @@ async fn token_obligatorio() {
     let temporal = TempDir::new().unwrap();
     let proveedor: Arc<dyn Proveedor> = Arc::new(ProveedorFijo::nuevo(Vec::new()));
     let app = app_temporal(temporal.path(), proveedor);
+    let puerto = puerto_libre();
 
-    let con_token = app::router(app.estado.clone(), Some("t".into()), 8090);
-    assert_eq!(estado_http(con_token.clone(), "/", None, None).await, 401);
+    let con_token = app::router(app.estado.clone(), Some("t".into()), puerto);
+    assert_eq!(estado_http(con_token.clone(), puerto, "/", None, None).await, 401);
     assert_eq!(
-        estado_http(con_token, "/", None, Some("Bearer t")).await,
+        estado_http(con_token, puerto, "/", None, Some("Bearer t")).await,
         200
     );
     assert_eq!(
-        estado_http(app::router(app.estado.clone(), None, 8090), "/", None, None).await,
+        estado_http(app::router(app.estado.clone(), None, puerto), puerto, "/", None, None).await,
         200
     );
 }
@@ -400,9 +414,13 @@ async fn host_ajeno_da_403() {
     let temporal = TempDir::new().unwrap();
     let proveedor: Arc<dyn Proveedor> = Arc::new(ProveedorFijo::nuevo(Vec::new()));
     let app = app_temporal(temporal.path(), proveedor);
-    let router = app::router(app.estado, None, 8090);
+    let puerto = puerto_libre();
+    let router = app::router(app.estado, None, puerto);
     for ruta in ["/", "/mcp"] {
-        assert_eq!(estado_host(router.clone(), ruta, "atacante.example:8090").await, 403);
+        assert_eq!(
+            estado_host(router.clone(), ruta, &format!("atacante.example:{puerto}")).await,
+            403
+        );
     }
 }
 
@@ -411,10 +429,12 @@ async fn origen_ajeno_da_403() {
     let temporal = TempDir::new().unwrap();
     let proveedor: Arc<dyn Proveedor> = Arc::new(ProveedorFijo::nuevo(Vec::new()));
     let app = app_temporal(temporal.path(), proveedor);
-    let router = app::router(app.estado, None, 8090);
+    let puerto = puerto_libre();
+    let router = app::router(app.estado, None, puerto);
+    let origen_ajeno = format!("https://atacante.example:{puerto}");
     for ruta in ["/", "/mcp"] {
         assert_eq!(
-            estado_http(router.clone(), ruta, Some("https://atacante.example:8090"), None).await,
+            estado_http(router.clone(), puerto, ruta, Some(&origen_ajeno), None).await,
             403
         );
     }
@@ -425,19 +445,22 @@ async fn sin_origen_se_acepta() {
     let temporal = TempDir::new().unwrap();
     let proveedor: Arc<dyn Proveedor> = Arc::new(ProveedorFijo::nuevo(Vec::new()));
     let app = app_temporal(temporal.path(), proveedor);
-    let router = app::router(app.estado, None, 8090);
-    assert_eq!(estado_http(router.clone(), "/", None, None).await, 200);
-    assert_eq!(estado_http(router, "/mcp", None, None).await, 200);
+    let puerto = puerto_libre();
+    let router = app::router(app.estado, None, puerto);
+    assert_eq!(estado_http(router.clone(), puerto, "/", None, None).await, 200);
+    assert_eq!(estado_http(router, puerto, "/mcp", None, None).await, 200);
 }
 
 #[tokio::test]
 async fn origen_local_en_otro_puerto_da_403() {
     let temporal = TempDir::new().unwrap();
     let app = app_temporal(temporal.path(), Arc::new(ProveedorFijo::nuevo(Vec::new())));
-    let router = app::router(app.estado, None, 8090);
+    let puerto = puerto_libre();
+    let router = app::router(app.estado, None, puerto);
+    let origen_otro_puerto = format!("http://localhost:{}", puerto_distinto(puerto));
     for ruta in ["/mcp", "/"] {
         assert_eq!(
-            estado_http(router.clone(), ruta, Some("http://localhost:3000"), None).await,
+            estado_http(router.clone(), puerto, ruta, Some(&origen_otro_puerto), None).await,
             403,
             "{ruta}"
         );
@@ -448,10 +471,12 @@ async fn origen_local_en_otro_puerto_da_403() {
 async fn host_local_en_otro_puerto_da_403() {
     let temporal = TempDir::new().unwrap();
     let app = app_temporal(temporal.path(), Arc::new(ProveedorFijo::nuevo(Vec::new())));
-    let router = app::router(app.estado, None, 8090);
+    let puerto = puerto_libre();
+    let router = app::router(app.estado, None, puerto);
+    let host_otro_puerto = format!("127.0.0.1:{}", puerto_distinto(puerto));
     for ruta in ["/", "/mcp"] {
         assert_eq!(
-            estado_host(router.clone(), ruta, "127.0.0.1:9999").await,
+            estado_host(router.clone(), ruta, &host_otro_puerto).await,
             403,
             "{ruta}"
         );
@@ -462,14 +487,17 @@ async fn host_local_en_otro_puerto_da_403() {
 async fn host_y_origen_en_el_puerto_servido_se_aceptan() {
     let temporal = TempDir::new().unwrap();
     let app = app_temporal(temporal.path(), Arc::new(ProveedorFijo::nuevo(Vec::new())));
-    let router = app::router(app.estado, None, 8090);
+    let puerto = puerto_libre();
+    let router = app::router(app.estado, None, puerto);
+    let host_local = format!("localhost:{puerto}");
+    let origen_local = format!("http://localhost:{puerto}");
     for ruta in ["/", "/mcp"] {
         assert_eq!(
             solicitar_http(
                 router.clone(),
                 ruta,
-                "localhost:8090",
-                Some("http://localhost:8090"),
+                &host_local,
+                Some(&origen_local),
                 None,
             )
             .await,
@@ -524,7 +552,7 @@ fn escriba_recarga_proyectos_sin_reiniciar() {
 #[test]
 fn estado_sin_escriba_anuncia_pendientes_sin_recuperarlos() {
     let temporal = TempDir::new().unwrap();
-    escribir_config(temporal.path(), "127.0.0.1:8090");
+    escribir_config(temporal.path(), "127.0.0.1:0");
     fs::create_dir_all(temporal.path().join("datos")).unwrap();
     let indice = Indice::abrir(&temporal.path().join("datos/indice.db")).unwrap();
     let id = indice.encolar(TipoTrabajo::Ficha, "atlas", "atlas").unwrap();
@@ -549,7 +577,7 @@ fn estado_sin_escriba_anuncia_pendientes_sin_recuperarlos() {
 fn estado_muestra_el_costo_en_una_linea_legible() {
     let temporal = TempDir::new().unwrap();
     let raiz = temporal.path();
-    escribir_config(raiz, "127.0.0.1:8090");
+    escribir_config(raiz, "127.0.0.1:0");
     fs::create_dir_all(raiz.join("datos")).unwrap();
     let indice = Indice::abrir(&raiz.join("datos/indice.db")).unwrap();
     for (costo, esperado) in [
@@ -581,7 +609,7 @@ fn estado_muestra_el_costo_en_una_linea_legible() {
 fn ficha_sale_con_codigo_uno_si_el_tope_ya_se_alcanzo() {
     let temporal = TempDir::new().unwrap();
     let raiz = temporal.path();
-    escribir_config(raiz, "127.0.0.1:8090");
+    escribir_config(raiz, "127.0.0.1:0");
     let ruta = raiz.join("alejandria.toml");
     let config = fs::read_to_string(&ruta).unwrap();
     fs::write(ruta, format!("{config}\n[escriba]\nprograma = \"proveedor-inexistente\"\nargumentos = []\nformato = \"texto\"\ncarpeta_trabajo = \"datos/escriba/trabajo\"\ntope_tokens_diario = 0\n")).unwrap();
@@ -713,7 +741,7 @@ fn puerto_ocupado_queda_en_el_registro_antes_de_salir() {
 #[test]
 fn servir_avisa_si_falta_la_variable_del_token() {
     let temporal = TempDir::new().unwrap();
-    escribir_config(temporal.path(), "0.0.0.0:8090");
+    escribir_config(temporal.path(), "0.0.0.0:0");
     let ruta = temporal.path().join("alejandria.toml");
     let variable = "ALEJANDRIA_TOKEN_PRUEBA_AUSENTE";
     let config = fs::read_to_string(&ruta).unwrap().replace(
@@ -741,7 +769,7 @@ fn servir_avisa_si_falta_la_variable_del_token() {
 #[test]
 fn servir_sin_token_rechaza_escucha_no_local() {
     let temporal = TempDir::new().unwrap();
-    escribir_config(temporal.path(), "0.0.0.0:8090");
+    escribir_config(temporal.path(), "0.0.0.0:0");
     let salida = ejecutar_cli(temporal.path(), "servir");
     assert!(!salida.status.success());
     assert!(salida_texto(&salida).contains("sin un token"));
@@ -749,11 +777,12 @@ fn servir_sin_token_rechaza_escucha_no_local() {
 
 async fn estado_http(
     router: axum::Router,
+    puerto: u16,
     ruta: &str,
     origen: Option<&str>,
     autorizacion: Option<&str>,
 ) -> u16 {
-    solicitar_http(router, ruta, "127.0.0.1:8090", origen, autorizacion).await
+    solicitar_http(router, ruta, &format!("127.0.0.1:{puerto}"), origen, autorizacion).await
 }
 
 async fn estado_host(router: axum::Router, ruta: &str, host: &str) -> u16 {
@@ -885,10 +914,13 @@ fn r1_un_programa_inexistente_agota_sus_intentos_y_aparece_en_avisos() {
         formato: alejandria::escriba::proveedor::FormatoSalida::Texto,
     }));
     r1_registrar_acta(&app, raiz);
-    let mut ahora = Utc::now() + chrono::Duration::seconds(1);
+    // Margen bajo carga: la espera se cuenta desde el fallo real (`ahora.max(Utc::now())`), así
+    // que avanzar justo la espera desde la hora de captura falla si el proceso tarda más que el
+    // colchón inicial. Se parte con minutos de sobra y cada paso suma la espera más un extra.
+    let mut ahora = Utc::now() + chrono::Duration::minutes(2);
     for minutos in [1, 5, 15, 60, 60, 0] {
         assert!(app.escriba.procesar_siguiente(ahora).unwrap(), "reintento a {ahora}");
-        ahora += chrono::Duration::minutes(minutos);
+        ahora += chrono::Duration::minutes(minutos) + chrono::Duration::seconds(30);
     }
     let errores = app.estado.indice.trabajos_con_error(None).unwrap();
     assert_eq!(errores.len(), 1);
@@ -902,7 +934,7 @@ fn r1_un_programa_inexistente_agota_sus_intentos_y_aparece_en_avisos() {
 fn r1_seis_esperas_del_proveedor_aparecen_en_avisos_y_estado() {
     let temporal = TempDir::new().unwrap();
     let raiz = temporal.path();
-    escribir_config(raiz, "127.0.0.1:8090");
+    escribir_config(raiz, "127.0.0.1:0");
     escribir_proyecto(raiz, raiz);
     let app = app_temporal(raiz, Arc::new(alejandria::escriba::proveedor::ProveedorComando {
         programa: "powershell".into(),
@@ -915,9 +947,12 @@ fn r1_seis_esperas_del_proveedor_aparecen_en_avisos_y_estado() {
     }));
     r1_registrar_acta(&app, raiz);
     let objetivo = &app.estado.biblioteca.listar_actas("atlas").unwrap()[0].id;
-    let inicio = Utc::now() + chrono::Duration::minutes(1);
+    // Margen bajo carga, como en la prueba hermana: se parte varios minutos en el futuro y cada
+    // hora de espera avanzada lleva dos minutos extra, para que un `powershell` lento no deje la
+    // hora pedida antes del reintento programado desde el fallo real.
+    let inicio = Utc::now() + chrono::Duration::minutes(5);
     for n in 0..6 {
-        let ahora = inicio + chrono::Duration::hours(n);
+        let ahora = inicio + chrono::Duration::minutes(62 * n);
         assert!(app.escriba.procesar_siguiente(ahora).unwrap());
         assert!(!app.escriba.procesar_siguiente(ahora + chrono::Duration::minutes(59)).unwrap());
         let resumen = herramientas::donde_quedamos(&app.estado, "atlas").unwrap();

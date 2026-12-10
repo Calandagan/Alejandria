@@ -18,9 +18,26 @@ use tower::ServiceExt;
 
 const PROYECTO: &str = "atlas";
 
+/// Un puerto libre elegido al momento (el sistema asigna uno al escuchar en el 0): las pruebas
+/// nunca usan el puerto del servidor real, que puede estar encendido todo el tiempo.
+fn puerto_libre() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+/// Un puerto distinto del dado, para los casos de «otro puerto»: usar uno fijo podría coincidir
+/// con el puerto libre elegido justo en esa prueba.
+fn puerto_distinto(puerto: u16) -> u16 {
+    puerto.wrapping_add(1).max(1)
+}
+
 struct Banco {
     estado: Arc<Estado>,
     _temporal: TempDir,
+    puerto: u16,
 }
 
 impl Banco {
@@ -44,8 +61,10 @@ impl Banco {
         Self {
             estado,
             _temporal: temporal,
+            puerto: puerto_libre(),
         }
     }
+
 
     async fn get(&self, uri: &str) -> (u16, String) {
         let respuesta = ruta_web(self.estado.clone())
@@ -71,7 +90,9 @@ impl Banco {
 
     /// Un formulario que viene de una página de este mismo servidor, como lo manda un navegador.
     async fn post_local(&self, uri: &str, formulario: &str) -> Respuesta {
-        self.post(uri, &CABECERAS_LOCALES, formulario).await
+        let host = format!("127.0.0.1:{}", self.puerto);
+        let origin = format!("http://127.0.0.1:{}", self.puerto);
+        self.post(uri, &[("host", &host), ("origin", &origin)], formulario).await
     }
 
     async fn enviar(
@@ -137,9 +158,6 @@ struct Respuesta {
     ubicacion: Option<String>,
     cuerpo: String,
 }
-
-const CABECERAS_LOCALES: [(&str, &str); 2] =
-    [("host", "127.0.0.1:8090"), ("origin", "http://127.0.0.1:8090")];
 
 fn acta(banco: &Banco, que_hice: &str) -> Acta {
     acta_con_ideas(banco, que_hice, "")
@@ -866,20 +884,25 @@ async fn cambiar_estado_de_idea_exige_origen_local() {
 
     // Todo lo que no sea `Origin` igual a `http://<Host>` (o un `Referer` del mismo host sin
     // `Origin`) se rechaza sin escribir.
+    let host_local = format!("127.0.0.1:{}", banco.puerto);
+    let origen_otro_puerto = format!("http://127.0.0.1:{}", puerto_distinto(banco.puerto));
+    let referer_ajeno = format!("http://otro.example/http://{host_local}/");
+    let referer_local = format!("http://{host_local}/p/atlas");
+    let origen_https = format!("https://{host_local}");
     let rechazadas: [&[(&str, &str)]; 8] = [
-        &[("host", "127.0.0.1:8090")],
+        &[("host", &host_local)],
         &[],
-        &[("host", "127.0.0.1:8090"), ("origin", "http://otro.example")],
-        &[("host", "127.0.0.1:8090"), ("origin", "http://127.0.0.1:9999")],
-        &[("host", "127.0.0.1:8090"), ("origin", "null")],
-        &[("host", "127.0.0.1:8090"), ("referer", "http://otro.example/http://127.0.0.1:8090/")],
+        &[("host", &host_local), ("origin", "http://otro.example")],
+        &[("host", &host_local), ("origin", &origen_otro_puerto)],
+        &[("host", &host_local), ("origin", "null")],
+        &[("host", &host_local), ("referer", &referer_ajeno)],
         // Un `Origin` que no coincide manda sobre un `Referer` que sí.
         &[
-            ("host", "127.0.0.1:8090"),
+            ("host", &host_local),
             ("origin", "http://otro.example"),
-            ("referer", "http://127.0.0.1:8090/p/atlas"),
+            ("referer", &referer_local),
         ],
-        &[("host", "127.0.0.1:8090"), ("origin", "https://127.0.0.1:8090")],
+        &[("host", &host_local), ("origin", &origen_https)],
     ];
     for cabeceras in rechazadas {
         let respuesta = banco.post(uri, cabeceras, "estado=abandonada").await;
@@ -909,16 +932,30 @@ async fn el_origen_se_compara_con_el_host_de_la_peticion() {
     let banco = Banco::nuevo();
     guardar_idea(&banco, &idea("I-0000a002", "Idea en curso", EstadoIdea::AMedias, 2), "Texto.");
     let uri = "/p/atlas/idea/I-0000a002/estado";
+    let host_local = format!("127.0.0.1:{}", banco.puerto);
+    let referer_local = format!("http://{host_local}/p/atlas/idea/I-0000a002");
+    let host_mayusculas = format!("LocalHost:{}", banco.puerto);
+    let origen_local = format!("http://localhost:{}", banco.puerto);
+    let host_localhost = format!("localhost:{}", banco.puerto);
+    let origen_mayusculas = format!("http://LOCALHOST:{}", banco.puerto);
     let aceptadas: [(&[(&str, &str)], EstadoIdea, &str); 3] = [
         // Sin `Origin`, un `Referer` del mismo host basta.
         (
-            &[("host", "127.0.0.1:8090"), ("referer", "http://127.0.0.1:8090/p/atlas/idea/I-0000a002")],
+            &[("host", &host_local), ("referer", &referer_local)],
             EstadoIdea::Hecha,
             "hecha",
         ),
         // El host no distingue mayúsculas.
-        (&[("host", "LocalHost:8090"), ("origin", "http://localhost:8090")], EstadoIdea::Enterrada, "enterrada"),
-        (&[("host", "localhost:8090"), ("origin", "http://LOCALHOST:8090")], EstadoIdea::AMedias, "a_medias"),
+        (
+            &[("host", &host_mayusculas), ("origin", &origen_local)],
+            EstadoIdea::Enterrada,
+            "enterrada",
+        ),
+        (
+            &[("host", &host_localhost), ("origin", &origen_mayusculas)],
+            EstadoIdea::AMedias,
+            "a_medias",
+        ),
     ];
 
     for (cabeceras, esperado, valor) in aceptadas {
@@ -933,7 +970,7 @@ async fn los_post_tambien_pasan_por_la_validacion_global_de_host_y_origen() {
     let banco = Banco::nuevo();
     guardar_idea(&banco, &idea("I-0000a002", "Idea en curso", EstadoIdea::AMedias, 2), "Texto.");
     let uri = "/p/atlas/idea/I-0000a002/estado";
-    let router = || alejandria::app::router(banco.estado.clone(), None, 8090);
+    let router = || alejandria::app::router(banco.estado.clone(), None, banco.puerto);
 
     // Un host que no es el local no pasa aunque el `Origin` coincida con él.
     let ajeno = [("host", "otro.example"), ("origin", "http://otro.example")];
@@ -941,7 +978,10 @@ async fn los_post_tambien_pasan_por_la_validacion_global_de_host_y_origen() {
     assert_eq!(respuesta.estado, 403);
     assert_eq!(banco.idea("I-0000a002").0.estado, EstadoIdea::AMedias);
 
-    let respuesta = banco.enviar(router(), uri, &CABECERAS_LOCALES, "estado=hecha").await;
+    let host_local = format!("127.0.0.1:{}", banco.puerto);
+    let origen_local = format!("http://127.0.0.1:{}", banco.puerto);
+    let locales = [("host", host_local.as_str()), ("origin", origen_local.as_str())];
+    let respuesta = banco.enviar(router(), uri, &locales, "estado=hecha").await;
     assert_eq!(respuesta.estado, 303);
     assert_eq!(banco.idea("I-0000a002").0.estado, EstadoIdea::Hecha);
 }
@@ -987,7 +1027,8 @@ async fn marcar_idea_como_revisada() {
     let (_, pagina) = banco.get("/p/atlas/idea/I-0000a002").await;
     let formulario = format!("huella={}", huella_mostrada(&pagina));
 
-    let sin_origen = banco.post(uri, &[("host", "127.0.0.1:8090")], &formulario).await;
+    let host_local = format!("127.0.0.1:{}", banco.puerto);
+    let sin_origen = banco.post(uri, &[("host", &host_local)], &formulario).await;
     assert_eq!(sin_origen.estado, 403);
     assert!(!banco.idea("I-0000a002").0.revisada);
     assert_eq!(banco.commits(), commits);
@@ -1079,7 +1120,8 @@ async fn marcar_ficha_revisada() {
     assert_eq!(huella, alejandria::documento::huella("# Ficha del piloto\n\nEstado actual.\n"));
     let formulario = format!("huella={huella}");
 
-    let sin_origen = banco.post(uri, &[("host", "127.0.0.1:8090")], &formulario).await;
+    let host_local = format!("127.0.0.1:{}", banco.puerto);
+    let sin_origen = banco.post(uri, &[("host", &host_local)], &formulario).await;
     assert_eq!(sin_origen.estado, 403);
     assert!(banco.estado.biblioteca.leer_revision(PROYECTO).unwrap().ficha_revisada_hash.is_none());
 

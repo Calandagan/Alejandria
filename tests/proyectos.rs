@@ -437,7 +437,19 @@ fn config_del_repo_carga() {
     let hogar = Path::new("C:/Users/X");
     let resuelta = config.resolver(Path::new("C:/repo"), hogar, "~/.codex/sessions");
 
-    assert_eq!(config.servidor.direccion, "127.0.0.1:8090");
+    // El ejemplo trae una dirección local con un puerto concreto para el servidor real; esta
+    // prueba no abre ningún servidor, así que no fija el número: basta el host local y un puerto
+    // válido distinto de cero.
+    let (host_ejemplo, puerto_ejemplo) = config
+        .servidor
+        .direccion
+        .rsplit_once(':')
+        .expect("la dirección del ejemplo debe traer puerto");
+    assert_eq!(host_ejemplo, "127.0.0.1");
+    assert!(
+        puerto_ejemplo.parse::<u16>().is_ok_and(|puerto| puerto > 0),
+        "puerto del ejemplo no válido: {puerto_ejemplo}"
+    );
     assert_eq!(resuelta.to_string_lossy().replace('\\', "/"), "C:/Users/X/.codex/sessions");
     assert!(config
         .resolver(Path::new("repo"), hogar, "datos")
