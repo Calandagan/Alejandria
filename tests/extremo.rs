@@ -681,6 +681,58 @@ fn servir_recupera_trabajos_en_curso_una_vez() {
 }
 
 #[test]
+fn servir_borra_las_subcarpetas_de_llamada_huerfanas_al_arrancar() {
+    let temporal = TempDir::new().unwrap();
+    let raiz = temporal.path();
+    escribir_config(raiz, "127.0.0.1:0");
+    let ruta_config = raiz.join("alejandria.toml");
+    let config = fs::read_to_string(&ruta_config).unwrap();
+    fs::write(
+        ruta_config,
+        format!("{config}\n[escriba]\nprograma = \"cmd\"\nargumentos = []\nformato = \"texto\"\ncarpeta_trabajo = \"datos/escriba/trabajo\"\ntope_tokens_diario = 1000\n"),
+    )
+    .unwrap();
+
+    let trabajo = raiz.join("datos/escriba/trabajo");
+    let huerfana = trabajo.join("llamada-4242-3");
+    let otra_huerfana = trabajo.join("llamada-7-0");
+    for carpeta in [&huerfana, &otra_huerfana] {
+        fs::create_dir_all(carpeta).unwrap();
+        fs::write(carpeta.join("resto.txt"), "quedó de una llamada interrumpida").unwrap();
+    }
+    // Lo que no sigue el patrón `llamada-<pid>-<n>`, y un archivo con ese nombre, se conservan.
+    let conservada = trabajo.join("llamada-abc-1");
+    let manual = trabajo.join("trabajo-manual");
+    fs::create_dir_all(&conservada).unwrap();
+    fs::create_dir_all(&manual).unwrap();
+    let archivo = trabajo.join("llamada-9-9");
+    fs::write(&archivo, "un archivo, no una subcarpeta").unwrap();
+
+    let mut proceso = Command::new(env!("CARGO_BIN_EXE_alejandria"))
+        .current_dir(raiz)
+        .arg("servir")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let limite = Instant::now() + Duration::from_secs(8);
+    while huerfana.exists() && Instant::now() < limite {
+        if let Some(estado) = proceso.try_wait().unwrap() {
+            panic!("servir terminó antes de borrar las huérfanas: {estado}");
+        }
+        thread::sleep(Duration::from_millis(40));
+    }
+    let _ = proceso.kill();
+    let _ = proceso.wait();
+
+    assert!(!huerfana.exists(), "la subcarpeta huérfana debió borrarse al arrancar");
+    assert!(!otra_huerfana.exists(), "la subcarpeta huérfana debió borrarse al arrancar");
+    assert!(conservada.is_dir(), "una carpeta fuera del patrón se conserva");
+    assert!(manual.is_dir(), "una carpeta fuera del patrón se conserva");
+    assert!(archivo.is_file(), "un archivo con ese nombre no es una subcarpeta huérfana");
+}
+
+#[test]
 fn servir_crea_un_registro_diario_utf8_sin_ansi() {
     let temporal = TempDir::new().unwrap();
     let raiz = temporal.path();

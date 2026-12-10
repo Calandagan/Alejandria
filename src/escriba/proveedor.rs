@@ -104,6 +104,14 @@ fn senal_de_disponibilidad(mensaje: &str) -> bool {
 pub trait Proveedor: Send + Sync {
     fn nombre(&self) -> String;
     fn completar(&self, instrucciones: &str) -> Result<Respuesta>;
+
+    /// Borra las subcarpetas de llamadas que una caída pudo dejar a medias y devuelve cuántas
+    /// borró. El servidor la llama al arrancar, con el puerto ya tomado: que el puerto esté
+    /// ocupado por este proceso prueba que no corre otra instancia cuyas llamadas vivas se
+    /// pudieran borrar por error. Un proveedor sin carpeta de trabajo no tiene nada que borrar.
+    fn borrar_llamadas_huerfanas(&self) -> Result<usize> {
+        Ok(0)
+    }
 }
 
 pub struct ProveedorComando {
@@ -286,6 +294,66 @@ impl ProveedorComando {
     }
 }
 
+/// Borra las subcarpetas `llamada-<pid>-<n>` que queden en `carpeta_trabajo`: son de llamadas
+/// interrumpidas, porque la limpieza al soltar la llamada no alcanzó a correr. Solo esas
+/// subcarpetas; cualquier otra cosa de la carpeta queda intacta. Una carpeta que no existe aún
+/// no es un error, y una subcarpeta que no se pueda borrar se anota y no detiene a las demás.
+fn borrar_subcarpetas_de_llamada(carpeta_trabajo: &Path) -> Result<usize> {
+    let entradas = match fs::read_dir(carpeta_trabajo) {
+        Ok(entradas) => entradas,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => {
+            return Err(error).with_context(|| {
+                format!("leer la carpeta de trabajo del proveedor: {}", carpeta_trabajo.display())
+            });
+        }
+    };
+    let mut borradas = 0;
+    for entrada in entradas {
+        let entrada = match entrada {
+            Ok(entrada) => entrada,
+            Err(error) => {
+                tracing::warn!(
+                    "No se pudo leer una entrada de {}: {error}",
+                    carpeta_trabajo.display()
+                );
+                continue;
+            }
+        };
+        if !es_subcarpeta_de_llamada(&entrada.file_name())
+            || !entrada.file_type().is_ok_and(|tipo| tipo.is_dir())
+        {
+            continue;
+        }
+        match fs::remove_dir_all(entrada.path()) {
+            Ok(()) => borradas += 1,
+            Err(error) => tracing::warn!(
+                ruta = %entrada.path().display(),
+                "No se pudo borrar la subcarpeta de trabajo huérfana: {error}"
+            ),
+        }
+    }
+    Ok(borradas)
+}
+
+/// Si un nombre sigue el patrón de subcarpeta de llamada (`llamada-<pid>-<n>`, con pid y
+/// número numéricos, como los crea `carpeta_de_llamada`).
+fn es_subcarpeta_de_llamada(nombre: &std::ffi::OsStr) -> bool {
+    let Some(nombre) = nombre.to_str() else {
+        return false;
+    };
+    let Some(resto) = nombre.strip_prefix("llamada-") else {
+        return false;
+    };
+    let Some((pid, numero)) = resto.split_once('-') else {
+        return false;
+    };
+    !pid.is_empty()
+        && pid.bytes().all(|byte| byte.is_ascii_digit())
+        && !numero.is_empty()
+        && numero.bytes().all(|byte| byte.is_ascii_digit())
+}
+
 /// Una subcarpeta de trabajo por llamada: existe mientras dura la llamada y se borra al
 /// soltarla, también si la llamada sale por error.
 struct CarpetaTemporal {
@@ -384,6 +452,10 @@ impl Proveedor for ProveedorComando {
             }),
             FormatoSalida::ClaudeJson => parsear_claude_con_stderr(&texto, stderr_indisponible),
         }
+    }
+
+    fn borrar_llamadas_huerfanas(&self) -> Result<usize> {
+        borrar_subcarpetas_de_llamada(&self.carpeta_trabajo)
     }
 }
 
@@ -583,6 +655,44 @@ mod pruebas {
             .filter(|(mensaje, esperado)| senal_de_disponibilidad(mensaje) != *esperado)
             .collect();
         assert!(discrepancias.is_empty(), "{discrepancias:?}");
+    }
+
+    #[test]
+    fn borra_solo_las_subcarpetas_de_llamada_con_pid_y_numero() {
+        let temporal = tempfile::tempdir().unwrap();
+        let carpeta = temporal.path();
+        for nombre in ["llamada-123-4", "llamada-999-0"] {
+            fs::create_dir_all(carpeta.join(nombre).join("sub")).unwrap();
+            fs::write(carpeta.join(nombre).join("resto.txt"), "quedó de una llamada").unwrap();
+        }
+        fs::create_dir(carpeta.join("llamada-abc-1")).unwrap();
+        fs::create_dir(carpeta.join("llamada-123")).unwrap();
+        fs::create_dir(carpeta.join("otra-carpeta")).unwrap();
+        fs::write(carpeta.join("llamada-5-5"), "un archivo, no una subcarpeta").unwrap();
+        let proveedor = ProveedorComando {
+            programa: "cmd".into(),
+            argumentos: Vec::new(),
+            entorno: Vec::new(),
+            carpeta_trabajo: carpeta.to_path_buf(),
+            formato: FormatoSalida::Texto,
+            limite_seg: 5,
+        };
+
+        assert_eq!(proveedor.borrar_llamadas_huerfanas().unwrap(), 2);
+
+        assert!(!carpeta.join("llamada-123-4").exists());
+        assert!(!carpeta.join("llamada-999-0").exists());
+        assert!(carpeta.join("llamada-abc-1").is_dir());
+        assert!(carpeta.join("llamada-123").is_dir());
+        assert!(carpeta.join("otra-carpeta").is_dir());
+        assert!(carpeta.join("llamada-5-5").is_file());
+
+        // Sin carpeta de trabajo todavía no hay nada que borrar ni es un error.
+        let proveedor = ProveedorComando {
+            carpeta_trabajo: carpeta.join("no-existe"),
+            ..proveedor
+        };
+        assert_eq!(proveedor.borrar_llamadas_huerfanas().unwrap(), 0);
     }
 
     #[test]

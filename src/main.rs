@@ -201,6 +201,19 @@ async fn servir(config: &Config, app: App, token: Option<String>) -> Result<()> 
         .local_addr()
         .context("obtener la dirección de escucha")?;
 
+    // Con el puerto ya tomado no corre otra instancia: toda subcarpeta `llamada-<pid>-<n>` que
+    // quede en la carpeta de trabajo es de una llamada interrumpida. Se borra ahora, antes de
+    // soltar a los trabajadores, para no tocar ninguna llamada de este proceso.
+    match app.escriba.proveedor.borrar_llamadas_huerfanas() {
+        Ok(0) => {}
+        Ok(borradas) => {
+            tracing::info!(borradas, "Se borraron subcarpetas de trabajo huérfanas al iniciar");
+        }
+        Err(error) => {
+            tracing::error!("Falló el borrado de subcarpetas huérfanas al iniciar: {error:#}")
+        }
+    }
+
     // Los trabajos interrumpidos se restauran antes de que el trabajador pueda tomar la cola.
     let recuperados = app.estado.indice.recuperar_en_curso()?;
     if recuperados > 0 {
