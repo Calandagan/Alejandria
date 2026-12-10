@@ -624,31 +624,65 @@ impl Indice {
         Ok(transaccion.commit()?)
     }
 
-    /// Toda ficha directa se registra al finalizar, sin pasar por la cola recuperable.
-    pub(crate) fn registrar_ficha_directa(
+    /// Reserva una ficha directa como trabajo en curso, o devuelve `None` si chocaría con uno
+    /// que ya va en curso. La comprobación y la inserción van en una sola transacción: la vía
+    /// directa no pasa por `tomar_trabajo`, así que sin esta reserva la cola podría tomar una
+    /// ficha (o un armado `ficha`) del mismo proyecto mientras la directa escribe la suya, y
+    /// dos directas podrían pisarse. Estando en curso, `tomar_trabajo` también respeta a la
+    /// directa, que ya no es invisible para la cola.
+    pub(crate) fn reservar_ficha_directa(
         &self,
         proyecto: &str,
         inicio: DateTime<Utc>,
+    ) -> Result<Option<i64>> {
+        let mut conexion = self.conexion()?;
+        let transaccion = conexion.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let en_curso: Vec<(TipoTrabajo, String, String)> = {
+            let mut consulta = transaccion.prepare(
+                "SELECT tipo, proyecto, objetivo FROM trabajos WHERE estado = 'en_curso'",
+            )?;
+            let filas = consulta.query_map([], |fila| {
+                Ok((leer_enum(fila, 0)?, fila.get(1)?, fila.get(2)?))
+            })?;
+            filas.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let suya = (TipoTrabajo::Ficha, proyecto.to_owned(), proyecto.to_owned());
+        if en_curso.iter().any(|otro| chocan(&suya, otro)) {
+            transaccion.commit()?;
+            return Ok(None);
+        }
+        transaccion.execute(
+            "INSERT INTO trabajos (tipo, proyecto, objetivo, estado, intentos, creado)
+             VALUES (?1, ?2, ?2, 'en_curso', 0, ?3)",
+            params![texto_enum(&TipoTrabajo::Ficha)?, proyecto, fecha_utc(inicio)],
+        )?;
+        let id = transaccion.last_insert_rowid();
+        transaccion.commit()?;
+        Ok(Some(id))
+    }
+
+    /// Cierra la reserva de una ficha directa con su uso y, si lo hubo, su error.
+    pub(crate) fn registrar_ficha_directa(
+        &self,
+        id: i64,
         usos: &[(DateTime<Utc>, Uso)],
         error: Option<&str>,
     ) -> Result<()> {
         let mut conexion = self.conexion()?;
         let transaccion = conexion.transaction()?;
         let estado = if error.is_some() { "error" } else { "terminado" };
-        transaccion.execute(
-            "INSERT INTO trabajos (tipo, proyecto, objetivo, estado, intentos, error, creado, terminado)
-             VALUES (?1, ?2, ?2, ?3, ?4, ?5, ?6, ?7)",
+        let actualizados = transaccion.execute(
+            "UPDATE trabajos SET estado = ?2, intentos = ?3, error = ?4, terminado = ?5
+             WHERE id = ?1 AND estado = 'en_curso'",
             params![
-                texto_enum(&TipoTrabajo::Ficha)?,
-                proyecto,
+                id,
                 estado,
                 i64::from(error.is_some()),
                 error,
-                fecha_utc(inicio),
                 fecha_utc(Utc::now()),
             ],
         )?;
-        let id = transaccion.last_insert_rowid();
+        ensure!(actualizados == 1, "La ficha directa {id} no está en curso");
         for (fecha, uso) in usos {
             acumular_uso(&transaccion, id, *fecha, uso)?;
         }
@@ -656,6 +690,17 @@ impl Indice {
             borrar_errores_superados(&transaccion, Some(id))?;
         }
         Ok(transaccion.commit()?)
+    }
+
+    /// Borra la reserva de una ficha directa que no llegó a llamar al proveedor: sin uso que
+    /// registrar, no queda trabajo en el índice, como hasta ahora.
+    pub(crate) fn borrar_reserva_ficha_directa(&self, id: i64) -> Result<()> {
+        let actualizados = self.conexion()?.execute(
+            "DELETE FROM trabajos WHERE id = ?1 AND estado = 'en_curso'",
+            [id],
+        )?;
+        ensure!(actualizados == 1, "La ficha directa {id} no está en curso");
+        Ok(())
     }
 
     pub fn fallar_trabajo(&self, id: i64, error: &str, proximo: Option<DateTime<Utc>>) -> Result<()> {

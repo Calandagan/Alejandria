@@ -252,6 +252,12 @@ impl Escriba {
     pub fn generar_ficha(&self, proyecto: &str) -> Result<Uso> {
         let inicio = Utc::now();
         ensure!(!self.tope_alcanzado(inicio, &[])?, TOPE_DIARIO_ALCANZADO);
+        // La vía directa no pasa por la cola: reserva su sitio como trabajo en curso para
+        // respetar la misma regla de choques (una ficha o un armado `ficha` del mismo proyecto
+        // en curso la bloquean, y ella bloquea a la cola mientras genera).
+        let Some(id_reserva) = self.indice.reservar_ficha_directa(proyecto, inicio)? else {
+            bail!("Ya hay una ficha en curso para {proyecto}; inténtalo cuando termine");
+        };
         let mut usos = Vec::new();
         let resultado = self.generar_ficha_con(proyecto, |prompt| {
             let fecha = Utc::now();
@@ -270,7 +276,9 @@ impl Escriba {
         });
         if !usos.is_empty() {
             let error = resultado.as_ref().err().map(error_registrable);
-            self.indice.registrar_ficha_directa(proyecto, inicio, &usos, error.as_deref())?;
+            self.indice.registrar_ficha_directa(id_reserva, &usos, error.as_deref())?;
+        } else {
+            self.indice.borrar_reserva_ficha_directa(id_reserva)?;
         }
         resultado
     }

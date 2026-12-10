@@ -2110,6 +2110,60 @@ fn la_ficha_directa_con_el_tope_alcanzado_no_llama_al_proveedor() {
 }
 
 #[test]
+fn la_ficha_directa_se_rechaza_si_hay_una_ficha_en_curso() {
+    let entorno = entorno("", false, true, 1000, |_, documento| {
+        vec![Ok(ficha_valida(documento.unwrap()))]
+    });
+    let indice = &entorno.escriba.indice;
+    indice.encolar(TipoTrabajo::Ficha, PROYECTO, PROYECTO).unwrap();
+    indice.tomar_trabajo(Utc::now()).unwrap().unwrap();
+
+    let error = entorno.escriba.generar_ficha(PROYECTO).unwrap_err();
+
+    assert!(
+        error.to_string().contains(&format!("Ya hay una ficha en curso para {PROYECTO}")),
+        "{error:#}"
+    );
+    assert!(error.to_string().contains("inténtalo cuando termine"), "{error:#}");
+    assert!(entorno.proveedor.recibido().is_empty(), "no debe llamar al proveedor");
+    assert!(entorno.biblioteca.leer_ficha(PROYECTO).unwrap().is_none());
+}
+
+#[test]
+fn la_ficha_directa_se_rechaza_si_hay_un_armado_de_ficha_en_curso() {
+    let entorno = entorno("", false, true, 1000, |_, documento| {
+        vec![Ok(ficha_valida(documento.unwrap()))]
+    });
+    let indice = &entorno.escriba.indice;
+    indice.encolar(TipoTrabajo::ReconstruirArmado, PROYECTO, "ficha").unwrap();
+    indice.tomar_trabajo(Utc::now()).unwrap().unwrap();
+
+    let error = entorno.escriba.generar_ficha(PROYECTO).unwrap_err();
+
+    assert!(
+        error.to_string().contains(&format!("Ya hay una ficha en curso para {PROYECTO}")),
+        "{error:#}"
+    );
+    assert!(entorno.proveedor.recibido().is_empty(), "no debe llamar al proveedor");
+    assert!(entorno.biblioteca.leer_ficha(PROYECTO).unwrap().is_none());
+}
+
+#[test]
+fn la_ficha_directa_no_choca_con_un_armado_que_no_escribe_la_ficha() {
+    let entorno = entorno("", false, true, 1000, |_, documento| {
+        vec![Ok(ficha_valida(documento.unwrap()))]
+    });
+    let indice = &entorno.escriba.indice;
+    indice.encolar(TipoTrabajo::ReconstruirArmado, PROYECTO, "componente:motor").unwrap();
+    indice.tomar_trabajo(Utc::now()).unwrap().unwrap();
+
+    let uso = entorno.escriba.generar_ficha(PROYECTO).unwrap();
+
+    assert_eq!(uso.tokens_entrada, 10);
+    assert!(entorno.biblioteca.leer_ficha(PROYECTO).unwrap().is_some());
+}
+
+#[test]
 fn la_ficha_se_reintenta_con_el_error_de_validacion() {
     let entorno = entorno("", false, true, 1000, |_, documento| {
         let referencia = documento.unwrap();
