@@ -311,6 +311,24 @@ Then build the project's card and start the server:
 .\target\release\alejandria.exe servir             # MCP on http://127.0.0.1:8090/mcp, web UI on http://127.0.0.1:8090/
 ```
 
+### Keep it running on Windows
+
+On Windows, you can register a per-user scheduled task named `Alejandria` (no administrator rights needed).
+It starts `scripts\servir-siempre.ps1` without a visible window at logon and again every 5 minutes as a
+watchdog: if the server already answers 200 on the configured address, the watchdog does nothing; otherwise
+it starts `scripts\iniciar.ps1`. The task runs only for the current user (interactive session, limited level)
+and restarts on failure. Install it with:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\instalar-inicio.ps1
+```
+
+Remove it with (this deletes the task only; it does not stop a running server):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\quitar-inicio.ps1
+```
+
 ### Other commands
 
 | Command | What it does |
