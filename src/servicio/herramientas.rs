@@ -1619,9 +1619,15 @@ fn comando_sin_rutas(que: &str) -> String {
 }
 
 /// Quita del final lo que quedó cortado a mitad de un nombre de prueba (`tests\test_`,
-/// `test_del`): sin extensión completa no es un dato, es el corte. Un último token completo
-/// (`npm test`, `ajustes.toml`) se queda tal cual.
+/// `test_del`) o de una ruta: sin extensión completa no es un dato, es el corte. Un último
+/// token completo (`npm test`, `ajustes.toml`) se queda tal cual.
 fn sin_fragmento_final_cortado(texto: &str) -> String {
+    // Cortado dentro de una comilla que nunca se cierra: el token entrecomillado final viene
+    // incompleto (la ruta de un programa, por ejemplo) y se descarta entero, no solo su último
+    // componente, que quedaría como una letra suelta (`npm test S`).
+    if let Some(util) = truncar_token_de_comilla_sin_cerrar(texto) {
+        return util;
+    }
     if texto.ends_with(|caracter: char| {
         caracter.is_whitespace() || matches!(caracter, ';' | '&' | '"' | '\'')
     }) {
@@ -1649,7 +1655,59 @@ fn sin_fragmento_final_cortado(texto: &str) -> String {
             return texto[..posicion].trim_end().to_owned();
         }
     }
+    // Sin comillas, una ruta final que queda con una sola letra (o tras la barra) también es el
+    // corte a mitad de un componente: se descarta el token entero de la ruta.
+    if let Some(util) = truncar_ruta_final_con_letra_suelta(texto) {
+        return util;
+    }
     texto.to_owned()
+}
+
+/// Si el texto termina dentro de una comilla doble sin cerrar, lo recorta al inicio del token
+/// que la abrió. Los separadores cuentan solo fuera de comillas, como en `segmentos_de_comando`.
+fn truncar_token_de_comilla_sin_cerrar(texto: &str) -> Option<String> {
+    let mut en_comillas = false;
+    let mut inicio_token = 0;
+    for (indice, caracter) in texto.char_indices() {
+        match caracter {
+            '"' => en_comillas = !en_comillas,
+            ';' | '&' | '|' | '\n' | '\r' if !en_comillas => {
+                inicio_token = indice + caracter.len_utf8()
+            }
+            caracter if caracter.is_whitespace() && !en_comillas => {
+                inicio_token = indice + caracter.len_utf8()
+            }
+            _ => {}
+        }
+    }
+    en_comillas.then(|| texto[..inicio_token].trim_end().to_owned())
+}
+
+/// Si el texto termina justo tras una barra, o con un único carácter tras la última barra de
+/// la ruta del último token, lo recorta al inicio de ese token. Una URL no es una ruta de disco
+/// y no se toca.
+fn truncar_ruta_final_con_letra_suelta(texto: &str) -> Option<String> {
+    let posicion = texto.rfind(['\\', '/'])?;
+    let fragmento = &texto[posicion + 1..];
+    if fragmento.chars().count() > 1
+        || fragmento.chars().any(|caracter| {
+            caracter.is_whitespace() || matches!(caracter, ';' | '&' | '|' | '"' | '\'' | '(' | ')')
+        })
+    {
+        return None;
+    }
+    let mut inicio_token = 0;
+    for (indice, caracter) in texto[..posicion].char_indices() {
+        if caracter.is_whitespace()
+            || matches!(caracter, ';' | '&' | '|' | '"' | '\'' | '(' | ')')
+        {
+            inicio_token = indice + caracter.len_utf8();
+        }
+    }
+    if texto[inicio_token..].contains("://") {
+        return None;
+    }
+    Some(texto[..inicio_token].trim_end().to_owned())
 }
 
 /// Los pasos de un comando que solo cambian de carpeta o anuncian: no dicen qué se probó.
@@ -2210,6 +2268,30 @@ mod pruebas_verificacion_legible {
                 r##""Set-Location \"D:\\Ejemplo\\app\"; D:\\Ejemplo\\venv\\Scripts\\python.exe -m pytest -q tests\\test_alpha.py tests\\test_del"##
             ),
             "test_alpha.py"
+        );
+    }
+
+    #[test]
+    fn el_nombre_corto_descarta_la_ruta_cortada_del_ultimo_segmento() {
+        // Tal como queda guardado tras el corte: el último segmento viene de una ruta
+        // entrecomillada que nunca se cierra, y su última letra no es parte del comando.
+        assert_eq!(
+            nombre_corto_de_prueba(
+                r##""Write-Host \"=== WEB TESTS ===\" ; Push-Location \"D:\\Ejemplo\\web\"; npm.cmd test; $rc = $LASTEXITCODE; Pop-Location; Write-Host \"=== OTRO ===\" ; Push-Location \"D:\\Ejemplo\\servicio\"; & \"D:\\Ejemplo\\servicio\\.venv-build\\S"##
+            ),
+            "npm test"
+        );
+        // El corte dentro de la comilla puede dejar más de una letra del componente.
+        assert_eq!(
+            nombre_corto_de_prueba(
+                r##"npm.cmd test; & \"D:\\Ejemplo\\servicio\\.venv-build\\Scr"##
+            ),
+            "npm test"
+        );
+        // Sin comillas, la letra suelta al final de la ruta tampoco cuenta.
+        assert_eq!(
+            nombre_corto_de_prueba(r"npm.cmd test; & D:\Ejemplo\servicio\.venv-build\S"),
+            "npm test"
         );
     }
 
