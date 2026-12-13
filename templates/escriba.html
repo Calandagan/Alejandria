@@ -14,6 +14,11 @@
         <p class="resumen-valor">{{ perfil_activo_nombre }}</p>
         {% if configurado %}
           <p class="resumen-detalle">{{ perfil_activo_id }} · {{ perfil_activo_tipo }}</p>
+          <form method="post" action="/escriba/idioma" class="perfil-acciones">
+            <span class="resumen-detalle">{% if en %}Output language:{% else %}Idioma de salida:{% endif %}</span>
+            <button type="submit" name="idioma" value="en" class="tema-opcion{% if idioma_escriba_en %} btn-primario{% else %} btn-secundario{% endif %}" aria-pressed="{{ idioma_escriba_en }}">EN</button>
+            <button type="submit" name="idioma" value="es" class="tema-opcion{% if !idioma_escriba_en %} btn-primario{% else %} btn-secundario{% endif %}" aria-pressed="{{ !idioma_escriba_en }}">ES</button>
+          </form>
         {% else %}
           <p class="resumen-detalle">{% if en %}Not configured in alejandria.toml{% else %}Sin configurar en alejandria.toml{% endif %}</p>
         {% endif %}

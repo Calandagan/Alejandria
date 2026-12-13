@@ -1,14 +1,14 @@
 {% extends "base.html" %}
 {% block contenido %}
   <div class="vista-cabecera">
-    <p class="miga"><a href="/p/{{ slug }}">Volver al proyecto</a></p>
+    <p class="miga"><a href="/p/{{ slug }}">{% if en %}Back to project{% else %}Volver al proyecto{% endif %}</a></p>
     <h1>{{ titulo }}</h1>
   </div>
 
   <section aria-labelledby="ficha-titulo" class="tarjeta">
-    <h2 id="ficha-titulo">Ficha completa</h2>
+    <h2 id="ficha-titulo">{% if en %}Full card{% else %}Ficha completa{% endif %}</h2>
     {% if ficha.is_empty() %}
-      <p class="vacio">Sin ficha todavía.</p>
+      <p class="vacio">{% if en %}No card yet.{% else %}Sin ficha todavía.{% endif %}</p>
     {% else %}
       <pre class="cuerpo texto">{{ ficha }}</pre>
     {% endif %}

@@ -1,50 +1,50 @@
 {% extends "base.html" %}
 {% import "fuentes.html" as macros %}
 {% block contenido %}
-  <p><a href="/p/{{ slug }}">Volver al proyecto</a> · <a href="/p/{{ slug }}/ideas">Volver al tablero de ideas</a></p>
+  <p><a href="/p/{{ slug }}">{% if en %}Back to project{% else %}Volver al proyecto{% endif %}</a> · <a href="/p/{{ slug }}/ideas">{% if en %}Back to ideas board{% else %}Volver al tablero de ideas{% endif %}</a></p>
   <h1>{{ titulo }}</h1>
   <p>Idea · {{ id }}</p>
-  <p>Estado actual: <span class="estado">{{ estado }}</span></p>
-  <p>Revisión: <span class="estado">{{ revision }}</span></p>
-  <p>Origen: {{ origen }}</p>
-  <p>Componentes: {{ componentes }}</p>
-  <p>Creada: {{ fecha }} · Actualizada: {{ actualizada }}</p>
+  <p>{% if en %}Current status{% else %}Estado actual{% endif %}: <span class="estado">{{ estado }}</span></p>
+  <p>{% if en %}Review{% else %}Revisión{% endif %}: <span class="estado">{{ revision }}</span></p>
+  <p>{% if en %}Origin{% else %}Origen{% endif %}: {{ origen }}</p>
+  <p>{% if en %}Components{% else %}Componentes{% endif %}: {{ componentes }}</p>
+  <p>{% if en %}Created{% else %}Creada{% endif %}: {{ fecha }} · {% if en %}Updated{% else %}Actualizada{% endif %}: {{ actualizada }}</p>
 
   <section aria-labelledby="texto-titulo">
-    <h2 id="texto-titulo">Descripción</h2>
+    <h2 id="texto-titulo">{% if en %}Description{% else %}Descripción{% endif %}</h2>
     <pre class="cuerpo">{{ cuerpo }}</pre>
   </section>
 
   <section aria-labelledby="cambiar-titulo">
-    <h2 id="cambiar-titulo">Cambiar el estado</h2>
+    <h2 id="cambiar-titulo">{% if en %}Change status{% else %}Cambiar el estado{% endif %}</h2>
     <form method="post" action="/p/{{ slug }}/idea/{{ id }}/estado" class="formulario">
-      <label for="estado">Estado de la idea</label>
+      <label for="estado">{% if en %}Idea status{% else %}Estado de la idea{% endif %}</label>
       <select id="estado" name="estado">
         {% for opcion in opciones %}
           <option value="{{ opcion.valor }}"{% if opcion.actual %} selected{% endif %}>{{ opcion.etiqueta }}</option>
         {% endfor %}
       </select>
-      <button type="submit">Guardar el estado</button>
+      <button type="submit">{% if en %}Save status{% else %}Guardar el estado{% endif %}</button>
     </form>
   </section>
 
   <section aria-labelledby="revisar-titulo">
-    <h2 id="revisar-titulo">Revisión de la idea</h2>
+    <h2 id="revisar-titulo">{% if en %}Idea review{% else %}Revisión de la idea{% endif %}</h2>
     {% if revisada %}
-      <p>Una persona ya revisó esta idea.</p>
+      <p>{% if en %}Someone has already reviewed this idea.{% else %}Una persona ya revisó esta idea.{% endif %}</p>
     {% else %}
-      <p>Nadie ha revisado esta idea todavía.</p>
+      <p>{% if en %}Nobody has reviewed this idea yet.{% else %}Nadie ha revisado esta idea todavía.{% endif %}</p>
       <form method="post" action="/p/{{ slug }}/idea/{{ id }}/revisada" class="formulario">
         <input type="hidden" name="huella" value="{{ huella }}">
-        <button type="submit">Marcar como revisada</button>
+        <button type="submit">{% if en %}Mark as reviewed{% else %}Marcar como revisada{% endif %}</button>
       </form>
     {% endif %}
   </section>
 
   <section aria-labelledby="fuentes-titulo">
-    <h2 id="fuentes-titulo">Fuentes</h2>
+    <h2 id="fuentes-titulo">{% if en %}Sources{% else %}Fuentes{% endif %}</h2>
     {% if fuentes.is_empty() %}
-      <p>Sin fuentes registradas.</p>
+      <p>{% if en %}No recorded sources.{% else %}Sin fuentes registradas.{% endif %}</p>
     {% else %}
       {{ macros::lista(fuentes) }}
     {% endif %}

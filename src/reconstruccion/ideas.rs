@@ -92,15 +92,16 @@ impl Escriba {
         if esta_armado(&self.datos, &proyecto.slug, objetivo)? {
             return Ok(uso_vacio());
         }
+        let idioma = self.idioma_actual();
         let entrada = self.entrada_del_grupo(
             proyecto,
             objetivo,
             "ideas",
-            instrucciones::ideas(self.idioma),
+            instrucciones::ideas(idioma),
         )?;
         let (validadas, uso) = completar_validado(
             &entrada.prompt,
-            instrucciones::cierre_correccion_cambio(self.idioma),
+            instrucciones::cierre_correccion_cambio(idioma),
             completar,
             |texto| validar_ideas(texto, &entrada.refs, &proyecto.componentes),
         )?;
@@ -173,15 +174,16 @@ impl Escriba {
         if esta_armado(&self.datos, &proyecto.slug, objetivo)? {
             return Ok(uso_vacio());
         }
+        let idioma = self.idioma_actual();
         let entrada = self.entrada_del_grupo(
             proyecto,
             objetivo,
             "decisiones",
-            instrucciones::decisiones(self.idioma),
+            instrucciones::decisiones(idioma),
         )?;
         let (validadas, uso) = completar_validado(
             &entrada.prompt,
-            instrucciones::cierre_correccion_cambio(self.idioma),
+            instrucciones::cierre_correccion_cambio(idioma),
             completar,
             |texto| validar_decisiones(texto, &entrada.refs, &proyecto.componentes),
         )?;

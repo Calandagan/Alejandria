@@ -52,9 +52,10 @@ impl Escriba {
         let (entran, fuera) = los_que_caben(&suyos, TOPE_LOTE_CARACTERES);
         // Los hechos que no entran en el prompt no se le muestran al modelo: tampoco se pueden citar.
         let refs = fuentes_de(&entran);
+        let idioma = self.idioma_actual();
         let mut prompt = format!(
             "{}\n\nProyecto: {}\nComponente: {componente}\n",
-            instrucciones::componente(self.idioma),
+            instrucciones::componente(idioma),
             proyecto.nombre
         );
         if fuera > 0 {
@@ -63,7 +64,7 @@ impl Escriba {
         let _ = write!(prompt, "\nHechos del componente:\n{}", hechos_en_texto(&entran));
         let (texto, uso) = completar_validado(
             &prompt,
-            instrucciones::cierre_correccion_pagina(self.idioma),
+            instrucciones::cierre_correccion_pagina(idioma),
             completar,
             |texto| validar_pagina_componente(texto, &refs),
         )?;
@@ -128,9 +129,10 @@ impl Escriba {
             refs.insert(cambio.id.clone());
             refs.extend(cambio.fuentes.iter().cloned());
         }
+        let idioma = self.idioma_actual();
         let mut prompt = format!(
             "{}\n\nProyecto: {}\nComponente: {componente}\n\nPágina actual:\n{}\n\nCambios nuevos:\n",
-            instrucciones::actualizar_componente(self.idioma),
+            instrucciones::actualizar_componente(idioma),
             proyecto.nombre,
             cuerpo.trim()
         );
@@ -146,7 +148,7 @@ impl Escriba {
         }
         let (texto, uso) = completar_validado(
             &prompt,
-            instrucciones::cierre_correccion_pagina(self.idioma),
+            instrucciones::cierre_correccion_pagina(idioma),
             completar,
             |texto| validar_pagina_componente(texto, &refs),
         )?;
@@ -217,9 +219,10 @@ impl Escriba {
         let (entran, fuera) = los_que_caben(&estados, sobra);
         let mut refs = fuentes_de(&entran);
         refs.extend(paginas.iter().flat_map(|(pagina, _)| pagina.fuentes.iter().cloned()));
+        let idioma = self.idioma_actual();
         let mut prompt = format!(
             "{}\n\nProyecto: {}\n\nPáginas de los componentes:\n{texto_paginas}",
-            instrucciones::ficha_reconstruida(self.idioma),
+            instrucciones::ficha_reconstruida(idioma),
             proyecto.nombre
         );
         if fuera > 0 {
@@ -228,7 +231,7 @@ impl Escriba {
         let _ = write!(prompt, "\nHechos de estado:\n{}", hechos_en_texto(&entran));
         let (texto, uso) = completar_validado(
             &prompt,
-            instrucciones::cierre_correccion_ficha(self.idioma),
+            instrucciones::cierre_correccion_ficha(idioma),
             completar,
             |texto| validar_ficha(texto, &refs),
         )?;

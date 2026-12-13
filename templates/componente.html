@@ -1,20 +1,20 @@
 {% extends "base.html" %}
 {% import "fuentes.html" as macros %}
 {% block contenido %}
-  <p><a href="/p/{{ slug }}">Volver al proyecto</a></p>
+  <p><a href="/p/{{ slug }}">{% if en %}Back to project{% else %}Volver al proyecto{% endif %}</a></p>
   <h1>{{ componente }}</h1>
-  <p>Página de componente · Actualizada: {{ actualizada }}</p>
-  <p>Origen: {{ origen }}</p>
+  <p>{% if en %}Component page · Updated{% else %}Página de componente · Actualizada{% endif %}: {{ actualizada }}</p>
+  <p>{% if en %}Origin{% else %}Origen{% endif %}: {{ origen }}</p>
 
   <section aria-labelledby="pagina-titulo">
-    <h2 id="pagina-titulo">Lo que se sabe del componente</h2>
+    <h2 id="pagina-titulo">{% if en %}What is known about this component{% else %}Lo que se sabe del componente{% endif %}</h2>
     <pre class="cuerpo">{{ cuerpo }}</pre>
   </section>
 
   <section aria-labelledby="fuentes-titulo">
-    <h2 id="fuentes-titulo">Fuentes</h2>
+    <h2 id="fuentes-titulo">{% if en %}Sources{% else %}Fuentes{% endif %}</h2>
     {% if fuentes.is_empty() %}
-      <p>Sin fuentes registradas.</p>
+      <p>{% if en %}No recorded sources.{% else %}Sin fuentes registradas.{% endif %}</p>
     {% else %}
       {{ macros::lista(fuentes) }}
     {% endif %}

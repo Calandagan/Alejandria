@@ -3,6 +3,7 @@
 **A local, private memory for multi-agent software work.** Coding agents (Claude Code, Codex, Antigravity and
 others) record what they did, and the next agent picks up the work without you having to explain it again.
 
+[![CI](https://github.com/Calandagan/Alejandria/actions/workflows/ci.yml/badge.svg)](https://github.com/Calandagan/Alejandria/actions/workflows/ci.yml)
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 ![Status: in development](https://img.shields.io/badge/status-in%20development-orange)
 ![Milestone 2 of 3: in progress](https://img.shields.io/badge/milestone-2%20of%203%20in%20progress-blue)

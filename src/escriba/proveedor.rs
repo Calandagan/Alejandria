@@ -15,7 +15,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::proceso::{GrupoProcesos, aplicar_prioridad_sin_ventana, matar_arbol};
-use crate::config::{Config, ConfigEscriba};
+use crate::config::{Config, ConfigEscriba, Idioma};
 use crate::indice::Uso;
 use crate::secretos::Filtro;
 
@@ -112,6 +112,12 @@ pub trait Proveedor: Send + Sync {
     /// pudieran borrar por error. Un proveedor sin carpeta de trabajo no tiene nada que borrar.
     fn borrar_llamadas_huerfanas(&self) -> Result<usize> {
         Ok(0)
+    }
+
+    /// Si el proveedor controla el idioma de salida en caliente (como `SelectorProveedor`),
+    /// devuelve ese idioma para que `Escriba` lo use en lugar del estático de `Config`.
+    fn idioma_override(&self) -> Option<Idioma> {
+        None
     }
 }
 

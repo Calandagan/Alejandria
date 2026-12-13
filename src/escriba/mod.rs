@@ -93,6 +93,10 @@ pub struct Rehecho {
 }
 
 impl Escriba {
+    pub(crate) fn idioma_actual(&self) -> Idioma {
+        self.proveedor.idioma_override().unwrap_or(self.idioma)
+    }
+
     /// Recupera actas sin cambio y sin trabajo pendiente, en curso o en error.
     pub fn barrer_actas_huerfanas(&self) -> Result<usize> {
         let proyectos = self.proyectos_actuales()?;
@@ -191,14 +195,15 @@ impl Escriba {
             "componentes_disponibles": configuracion.componentes,
             "referencias_validas": referencias.para_el_modelo,
         });
+        let idioma = self.idioma_actual();
         let instrucciones = format!(
             "{}\n\nMaterial de la acta:\n{}",
-            instrucciones::acta(self.idioma),
+            instrucciones::acta(idioma),
             serde_json::to_string_pretty(&material)?
         );
         let (redaccion, uso) = completar_validado(
             &instrucciones,
-            instrucciones::cierre_correccion_cambio(self.idioma),
+            instrucciones::cierre_correccion_cambio(idioma),
             completar,
             |texto| validar_redaccion_cambio(texto, &referencias.validas, &configuracion.componentes),
         )?;
@@ -321,14 +326,15 @@ impl Escriba {
         let (documentos, referencias) = self.documentos_ficha(configuracion)?;
         ensure!(!documentos.is_empty(), "el proyecto no tiene documentos de ficha indexados");
         let material = json!({"documentos": documentos});
+        let idioma = self.idioma_actual();
         let instrucciones = format!(
             "{}\n\nDocumentación disponible:\n{}",
-            instrucciones::ficha(self.idioma),
+            instrucciones::ficha(idioma),
             serde_json::to_string_pretty(&material)?
         );
         let (texto, uso) = completar_validado(
             &instrucciones,
-            instrucciones::cierre_correccion_ficha(self.idioma),
+            instrucciones::cierre_correccion_ficha(idioma),
             completar,
             |texto| validar_ficha(texto, &referencias),
         )?;

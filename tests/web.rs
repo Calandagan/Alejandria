@@ -1886,3 +1886,196 @@ async fn escriba_web_prueba_modelo_y_reintenta_trabajos_fallidos() {
         "{html_despues}"
     );
 }
+
+#[tokio::test]
+async fn vistas_de_detalle_y_errores_se_traducen_en_modo_en() {
+    let banco = Banco::nuevo();
+    banco
+        .estado
+        .biblioteca
+        .guardar_ficha(PROYECTO, "## What it is\n\nAtlas card.", "escriba")
+        .unwrap();
+    let c = cambio("C-20261205-120000-a001", "codex", "Entry title", "conv:codex:s1#m1");
+    banco.estado.biblioteca.guardar_cambio(&c, "Change body.", "escriba").unwrap();
+    guardar_idea(&banco, &idea("I-0000a001", "Idea uno", EstadoIdea::AMedias, 2), "Idea body.");
+    guardar_decision(
+        &banco,
+        &decision("D-0000b001", "Decision uno", EstadoDecision::Vigente, 2),
+        "Decision body.",
+    );
+    guardar_pagina(&banco, &pagina("motor"), "Engine notes.");
+    let copia = Conversacion {
+        herramienta: "codex".into(),
+        sesion: "s1".into(),
+        cwd: "D:/Atlas".into(),
+        rama: Some("main".into()),
+        modelo: Some("gpt-5".into()),
+        inicio: dia(1),
+        fin: dia(1),
+        mensajes: vec![Mensaje {
+            n: 1,
+            rol: Rol::Usuario,
+            fecha: dia(1),
+            texto: "Hello".into(),
+        }],
+        ediciones: Vec::new(),
+        pruebas: Vec::new(),
+        tokens: None,
+        reconocidos: Default::default(),
+        no_reconocidos: Default::default(),
+    };
+    let dir_copias = banco.estado.biblioteca.raiz().join("atlas/conversaciones");
+    let (_, doc_conv) = guardar_copia(&copia, PROYECTO, &banco.estado.filtro, &dir_copias).unwrap();
+    banco.estado.indice.indexar(&doc_conv).unwrap();
+
+    let router = ruta_web_con_opciones(banco.estado.clone(), None, Idioma::En);
+    for (uri, esperado_status, fragmentos) in [
+        (
+            "/p/atlas",
+            200,
+            vec!["Back to shelf", "Rebuilt history", "Where we left off", "View full card", "Timeline"],
+        ),
+        ("/p/atlas/ficha", 200, vec!["Back to project", "Full card"]),
+        ("/p/atlas/ideas", 200, vec!["Back to project", "Half-done", "unreviewed"]),
+        (
+            "/p/atlas/idea/I-0000a001",
+            200,
+            vec!["Back to ideas board", "Current status", "Save status", "Mark as reviewed"],
+        ),
+        ("/p/atlas/decisiones", 200, vec!["Back to project", "Active", "Discarded"]),
+        (
+            "/p/atlas/componente/motor",
+            200,
+            vec!["Component page", "What is known about this component", "Sources"],
+        ),
+        (
+            "/e/atlas/C-20261205-120000-a001",
+            200,
+            vec!["Back to project", "What was done", "Why", "Verification", "Pending", "Files"],
+        ),
+        ("/c/codex/s1", 200, vec!["Back to shelf", "Tool: codex", "Session: s1"]),
+        (
+            "/ruta-que-no-existe",
+            404,
+            vec!["Not found", "The requested page was not found.", "Back to shelf"],
+        ),
+    ] {
+        let resp = router
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri(uri)
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), esperado_status, "{uri}");
+        let html = String::from_utf8(
+            axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(html.contains("<html lang=\"en\""), "{uri}: {html}");
+        for fragmento in fragmentos {
+            assert!(html.contains(fragmento), "{uri} falta `{fragmento}`:\n{html}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn escriba_web_cambia_idioma_escriba_en_caliente() {
+    let banco = Banco::nuevo();
+    let ruta_config = banco._temporal.path().join("alejandria.toml");
+    fs::write(
+        &ruta_config,
+        r#"
+        idioma = "es"
+        [servidor]
+        direccion = "127.0.0.1:8090"
+        [rutas]
+        datos = "datos"
+        [vigilante]
+        intervalo_conversaciones_seg = 60
+        intervalo_documentos_min = 360
+        dias_codex = 3
+        [fuentes]
+        claude_code = "fuentes/claude"
+        codex = "fuentes/codex"
+        [exclusiones]
+        patrones = []
+        patrones_pruebas = []
+        [escriba.perfiles.demo]
+        tipo = "openai"
+        modelo = "gpt-4o-mini"
+        url_base = "http://127.0.0.1:11434/v1"
+        "#,
+    )
+    .unwrap();
+    let config = Config::cargar(&ruta_config).unwrap();
+    let selector = Arc::new(
+        SelectorProveedor::desde_config(&config, banco._temporal.path(), banco._temporal.path())
+            .unwrap(),
+    );
+    assert_eq!(selector.idioma_escriba(), Idioma::Es);
+
+    let router = ruta_web_con_selector(banco.estado.clone(), Some(Arc::clone(&selector)));
+    let host_local = format!("127.0.0.1:{}", banco.puerto);
+    let origen_local = format!("http://127.0.0.1:{}", banco.puerto);
+
+    let sin_origen = banco
+        .enviar(
+            router.clone(),
+            "/escriba/idioma",
+            &[("host", &host_local)],
+            "idioma=en",
+        )
+        .await;
+    assert_eq!(sin_origen.estado, 403);
+
+    let invalido = banco
+        .enviar(
+            router.clone(),
+            "/escriba/idioma",
+            &[("host", &host_local), ("origin", &origen_local)],
+            "idioma=fr",
+        )
+        .await;
+    assert_eq!(invalido.estado, 400);
+
+    let cambio = banco
+        .enviar(
+            router.clone(),
+            "/escriba/idioma",
+            &[("host", &host_local), ("origin", &origen_local)],
+            "idioma=en",
+        )
+        .await;
+    assert_eq!(cambio.estado, 303);
+    assert_eq!(cambio.ubicacion.as_deref(), Some("/escriba"));
+    assert_eq!(selector.idioma_escriba(), Idioma::En);
+
+    let resp = router
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/escriba")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let html = String::from_utf8(
+        axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(html.contains("action=\"/escriba/idioma\""), "{html}");
+    assert!(
+        html.contains("name=\"idioma\" value=\"en\" class=\"tema-opcion btn-primario\" aria-pressed=\"true\""),
+        "{html}"
+    );
+}

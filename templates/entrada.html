@@ -1,25 +1,25 @@
 {% extends "base.html" %}
 {% block contenido %}
-  <p><a href="/p/{{ slug }}">Volver al proyecto</a></p>
+  <p><a href="/p/{{ slug }}">{% if en %}Back to project{% else %}Volver al proyecto{% endif %}</a></p>
   <h1>{{ titulo }}</h1>
   <p>{{ tipo }} · {{ id }}</p>
-  <p>Fecha: {{ fecha }}</p>
-  <p>Agente: {{ agente }}</p>
+  <p>{% if en %}Date{% else %}Fecha{% endif %}: {{ fecha }}</p>
+  <p>{% if en %}Agent{% else %}Agente{% endif %}: {{ agente }}</p>
 
   <section>
-    <h2>Qué se hizo</h2>
+    <h2>{% if en %}What was done{% else %}Qué se hizo{% endif %}</h2>
     <div class="cuerpo">{{ que_hice }}</div>
   </section>
   <section>
-    <h2>Por qué</h2>
+    <h2>{% if en %}Why{% else %}Por qué{% endif %}</h2>
     <div class="cuerpo">{{ por_que }}</div>
   </section>
   <section>
-    <h2>Verificación</h2>
+    <h2>{% if en %}Verification{% else %}Verificación{% endif %}</h2>
     <div class="cuerpo">{{ verificacion }}</div>
     {% if !verificacion_detalle.is_empty() %}
       <details>
-        <summary>ver detalle</summary>
+        <summary>{% if en %}view details{% else %}ver detalle{% endif %}</summary>
         <ul>
           {% for linea in verificacion_detalle %}
             <li>{{ linea.texto }}{% if !linea.fuente.is_empty() %} ({% if linea.vinculada %}<a href="{{ linea.enlace }}">{{ linea.fuente }}</a>{% else %}{{ linea.fuente }}{% endif %}){% endif %}</li>
@@ -29,11 +29,11 @@
     {% endif %}
   </section>
   <section>
-    <h2>Pendiente</h2>
+    <h2>{% if en %}Pending{% else %}Pendiente{% endif %}</h2>
     <div class="cuerpo">{{ pendiente }}</div>
   </section>
   <section>
-    <h2>Archivos</h2>
+    <h2>{% if en %}Files{% else %}Archivos{% endif %}</h2>
     <div class="cuerpo">{{ archivos }}</div>
   </section>
   {% if !ideas.is_empty() %}
@@ -44,13 +44,13 @@
   {% endif %}
   {% if !cuerpo.is_empty() %}
     <section>
-      <h2>Detalle</h2>
+      <h2>{% if en %}Detail{% else %}Detalle{% endif %}</h2>
       <pre class="cuerpo">{{ cuerpo }}</pre>
     </section>
   {% endif %}
   {% if !fuentes.is_empty() %}
     <section>
-      <h2>Fuentes</h2>
+      <h2>{% if en %}Sources{% else %}Fuentes{% endif %}</h2>
       <ul>
         {% for fuente in fuentes %}
           <li>

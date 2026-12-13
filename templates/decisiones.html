@@ -1,23 +1,23 @@
 {% extends "base.html" %}
 {% import "fuentes.html" as macros %}
 {% block contenido %}
-  <p><a href="/p/{{ slug }}">Volver al proyecto</a></p>
-  <h1>Decisiones de {{ nombre }}</h1>
-  <p>Lo que el proyecto decidió y lo que descartó, con las fuentes de cada decisión.</p>
+  <p><a href="/p/{{ slug }}">{% if en %}Back to project{% else %}Volver al proyecto{% endif %}</a></p>
+  <h1>{% if en %}Decisions · {{ nombre }}{% else %}Decisiones de {{ nombre }}{% endif %}</h1>
+  <p>{% if en %}What the project decided and what it discarded, with each decision's sources.{% else %}Lo que el proyecto decidió y lo que descartó, con las fuentes de cada decisión.{% endif %}</p>
   {% for grupo in grupos %}
     <section aria-labelledby="decisiones-{{ grupo.clave }}">
       <h2 id="decisiones-{{ grupo.clave }}">{{ grupo.etiqueta }} ({{ grupo.decisiones.len() }})</h2>
       {% if grupo.decisiones.is_empty() %}
-        <p>Ninguna decisión en este estado.</p>
+        <p>{% if en %}No decisions in this state.{% else %}Ninguna decisión en este estado.{% endif %}</p>
       {% else %}
         {% for decision in grupo.decisiones %}
           <article>
             <h3 id="{{ decision.id }}">{{ decision.titulo }}</h3>
             <p>{{ decision.id }} · <span class="estado">{{ decision.revision }}</span></p>
-            <p>Origen: {{ decision.origen }} · Componentes: {{ decision.componentes }} · Actualizada: {{ decision.actualizada }}</p>
+            <p>{% if en %}Origin{% else %}Origen{% endif %}: {{ decision.origen }} · {% if en %}Components{% else %}Componentes{% endif %}: {{ decision.componentes }} · {% if en %}Updated{% else %}Actualizada{% endif %}: {{ decision.actualizada }}</p>
             <div class="cuerpo">{{ decision.cuerpo }}</div>
             {% if !decision.fuentes.is_empty() %}
-              <p>Fuentes:</p>
+              <p>{% if en %}Sources{% else %}Fuentes{% endif %}:</p>
               {{ macros::lista(&decision.fuentes) }}
             {% endif %}
           </article>

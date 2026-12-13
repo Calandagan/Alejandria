@@ -2,15 +2,17 @@ use std::sync::Arc;
 
 use askama::Template;
 use axum::extract::{Path, State};
+use axum::http::HeaderMap;
 use axum::response::Response;
 
+use crate::config::Idioma;
 use crate::conversaciones::{leer_copia, numero_de_ancla};
 use crate::indice::TipoDoc;
-use crate::servicio::herramientas::Estado;
 
 use super::comun::{
     en_bloqueante, error_interno, no_encontrado, proyecto_registrado, renderizar, segmento_valido,
 };
+use super::{EstadoWeb, idioma_peticion};
 
 struct MensajeVista {
     ancla: String,
@@ -22,6 +24,7 @@ struct MensajeVista {
 #[template(path = "conversacion.html")]
 struct ConversacionTemplate {
     titulo: String,
+    en: bool,
     proyecto: String,
     slug: String,
     herramienta: String,
@@ -31,12 +34,15 @@ struct ConversacionTemplate {
 }
 
 pub(super) async fn conversacion(
-    State(estado): State<Arc<Estado>>,
+    State(web): State<EstadoWeb>,
+    encabezados: HeaderMap,
     Path((herramienta, sesion)): Path<(String, String)>,
 ) -> Response {
     if !segmento_valido(&herramienta) || !segmento_valido(&sesion) {
         return no_encontrado().await;
     }
+    let en = idioma_peticion(&encabezados, web.idioma_defecto) == Idioma::En;
+    let estado = Arc::clone(&web.estado);
     let herramienta_buscada = herramienta.clone();
     let sesion_buscada = sesion.clone();
     let datos = en_bloqueante(move || {
@@ -72,7 +78,12 @@ pub(super) async fn conversacion(
             let mensajes = mensajes_vista(&cuerpo);
             let sin_mensajes = mensajes.is_empty();
             renderizar(ConversacionTemplate {
-                titulo: format!("Conversación {herramienta}/{sesion}"),
+                titulo: if en {
+                    format!("Conversation {herramienta}/{sesion}")
+                } else {
+                    format!("Conversación {herramienta}/{sesion}")
+                },
+                en,
                 proyecto: proyecto.nombre,
                 slug: proyecto.slug,
                 herramienta,

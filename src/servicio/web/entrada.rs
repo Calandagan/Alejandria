@@ -3,8 +3,10 @@ use std::sync::Arc;
 use anyhow::Result;
 use askama::Template;
 use axum::extract::{Path, State};
+use axum::http::HeaderMap;
 use axum::response::Response;
 
+use crate::config::Idioma;
 use crate::indice::{DocIndexado, TipoDoc};
 use crate::modelo::{Acta, Cambio, id_cambio_de_acta};
 use crate::servicio::herramientas::{
@@ -15,6 +17,7 @@ use crate::servicio::herramientas::{
 use super::comun::{
     en_bloqueante, error_interno, no_encontrado, proyecto_registrado, renderizar, segmento_valido,
 };
+use super::{EstadoWeb, idioma_peticion};
 
 /// Una fuente citada, con su enlace cuando apunta a un mensaje de una conversación.
 pub(super) struct FuenteVista {
@@ -39,7 +42,7 @@ pub(super) struct DetalleVerificacionVista {
   {{ super() }}
   {% if !conversacion.is_empty() %}
     <section>
-      <h2>Conversación</h2>
+      <h2>{% if en %}Conversation{% else %}Conversación{% endif %}</h2>
       <div class="cuerpo">{{ conversacion }}</div>
     </section>
   {% endif %}
@@ -48,6 +51,7 @@ pub(super) struct DetalleVerificacionVista {
 )]
 struct EntradaTemplate {
     titulo: String,
+    en: bool,
     slug: String,
     id: String,
     tipo: String,
@@ -66,7 +70,8 @@ struct EntradaTemplate {
 }
 
 pub(super) async fn entrada(
-    State(estado): State<Arc<Estado>>,
+    State(web): State<EstadoWeb>,
+    encabezados: HeaderMap,
     Path((slug, id)): Path<(String, String)>,
 ) -> Response {
     if !segmento_valido(&slug) || !segmento_valido(&id) || id.len() > 4096 {
@@ -77,6 +82,8 @@ pub(super) async fn entrada(
     if !id_de_entrada && id_documento.is_none() {
         return no_encontrado().await;
     }
+    let en = idioma_peticion(&encabezados, web.idioma_defecto) == Idioma::En;
+    let estado = Arc::clone(&web.estado);
     let datos = en_bloqueante(move || {
         if proyecto_registrado(&estado, &slug)?.is_none() {
             return Ok(None);
@@ -87,7 +94,7 @@ pub(super) async fn entrada(
                 .listar_actas(&slug)?
                 .into_iter()
                 .find(|acta| acta.id == id);
-            Ok(acta.map(|acta| vista_de_acta(&acta, &slug)))
+            Ok(acta.map(|acta| vista_de_acta(&acta, &slug, en)))
         } else if id.starts_with("C-") {
             let cambio = estado
                 .biblioteca
@@ -99,12 +106,19 @@ pub(super) async fn entrada(
             };
             let acta = acta_del_cambio(&estado, &cambio, &slug)?;
             let ideas = acta.as_ref().map(|acta| acta.ideas.clone()).unwrap_or_default();
-            Ok(Some(vista_de_cambio(&cambio, cuerpo, &slug, ideas, acta.as_ref())))
+            Ok(Some(vista_de_cambio(
+                &cambio,
+                cuerpo,
+                &slug,
+                ideas,
+                acta.as_ref(),
+                en,
+            )))
         } else if let Some(id_documento) = id_documento {
             let documento = estado.indice.obtener(&id_documento)?;
             Ok(documento
                 .filter(|documento| documento.tipo == TipoDoc::DocProyecto && documento.proyecto == slug)
-                .map(|documento| vista_de_documento(&documento, &slug)))
+                .map(|documento| vista_de_documento(&documento, &slug, en)))
         } else {
             Ok(None)
         }
@@ -117,22 +131,42 @@ pub(super) async fn entrada(
     }
 }
 
-fn vista_de_acta(acta: &Acta, slug: &str) -> EntradaTemplate {
+fn vista_de_acta(acta: &Acta, slug: &str, en: bool) -> EntradaTemplate {
     EntradaTemplate {
         titulo: titulo_de_acta(acta),
+        en,
         slug: slug.into(),
         id: acta.id.clone(),
-        tipo: "Acta · Pendiente de procesar".into(),
+        tipo: if en {
+            "Session record · Pending processing".into()
+        } else {
+            "Acta · Pendiente de procesar".into()
+        },
         fecha: acta.fecha.format("%Y-%m-%d %H:%M UTC").to_string(),
         agente: agente_visible(&acta.agente, Some(&acta.cliente_mcp)),
         que_hice: acta.que_hice.clone(),
-        por_que: valor_o_mensaje(&acta.por_que, "No se registró un motivo adicional."),
-        verificacion: valor_o_mensaje(&acta.verificacion_declarada, "Sin verificación registrada."),
+        por_que: valor_o_mensaje(
+            &acta.por_que,
+            if en { "No additional reason recorded." } else { "No se registró un motivo adicional." },
+        ),
+        verificacion: valor_o_mensaje(
+            &acta.verificacion_declarada,
+            if en { "No verification recorded." } else { "Sin verificación registrada." },
+        ),
         verificacion_detalle: Vec::new(),
         conversacion: "",
-        pendiente: valor_o_mensaje(&acta.pendiente, "No hay pendientes registrados."),
-        archivos: valor_o_mensaje(&acta.archivos_declarados.join("\n"), "Sin archivos declarados."),
-        ideas: valor_o_mensaje(&acta.ideas, "Sin ideas registradas."),
+        pendiente: valor_o_mensaje(
+            &acta.pendiente,
+            if en { "Nothing pending recorded." } else { "No hay pendientes registrados." },
+        ),
+        archivos: valor_o_mensaje(
+            &acta.archivos_declarados.join("\n"),
+            if en { "No declared files." } else { "Sin archivos declarados." },
+        ),
+        ideas: valor_o_mensaje(
+            &acta.ideas,
+            if en { "No ideas recorded." } else { "Sin ideas registradas." },
+        ),
         cuerpo: String::new(),
         fuentes: Vec::new(),
     }
@@ -157,24 +191,40 @@ fn vista_de_cambio(
     slug: &str,
     ideas: String,
     acta: Option<&Acta>,
+    en: bool,
 ) -> EntradaTemplate {
     let verificacion = resumen_verificacion(&cambio.verificacion);
     EntradaTemplate {
         titulo: cambio.titulo.clone(),
+        en,
         slug: slug.into(),
         id: cambio.id.clone(),
-        tipo: "Cambio".into(),
+        tipo: if en { "Change".into() } else { "Cambio".into() },
         fecha: cambio.fecha.format("%Y-%m-%d %H:%M UTC").to_string(),
         agente: agente_visible(&cambio.agente, acta.map(|acta| acta.cliente_mcp.as_str())),
         que_hice: acta.map(|acta| acta.que_hice.clone()).unwrap_or_else(|| cambio.titulo.clone()),
         por_que: acta
-            .map(|acta| valor_o_mensaje(&acta.por_que, "No se registró un motivo adicional."))
-            .unwrap_or_else(|| "No aplica para esta entrada.".into()),
-        verificacion: valor_o_mensaje(&verificacion, "Sin verificación registrada."),
+            .map(|acta| {
+                valor_o_mensaje(
+                    &acta.por_que,
+                    if en { "No additional reason recorded." } else { "No se registró un motivo adicional." },
+                )
+            })
+            .unwrap_or_else(|| {
+                if en {
+                    "Not applicable for this entry.".into()
+                } else {
+                    "No aplica para esta entrada.".into()
+                }
+            }),
+        verificacion: valor_o_mensaje(
+            &verificacion,
+            if en { "No verification recorded." } else { "Sin verificación registrada." },
+        ),
         verificacion_detalle: detalle_verificacion(&cambio.verificacion.pruebas)
             .into_iter()
             .map(|linea| {
-                let fuente = fuente_vista(&linea.fuente);
+                let fuente = fuente_vista_en(&linea.fuente, en);
                 DetalleVerificacionVista {
                     texto: linea.texto,
                     fuente: linea.fuente,
@@ -186,7 +236,10 @@ fn vista_de_cambio(
         conversacion: estado_conversacion(
             cambio.conversacion_no_identificada, cambio.conversacion_pudo_quedar_incompleta,
         ),
-        pendiente: valor_o_mensaje(&cambio.pendiente, "No hay pendientes registrados."),
+        pendiente: valor_o_mensaje(
+            &cambio.pendiente,
+            if en { "Nothing pending recorded." } else { "No hay pendientes registrados." },
+        ),
         archivos: valor_o_mensaje(
             &cambio
                 .archivos
@@ -194,40 +247,70 @@ fn vista_de_cambio(
                 .map(|archivo| archivo.ruta.as_str())
                 .collect::<Vec<_>>()
                 .join("\n"),
-            "Sin archivos declarados.",
+            if en { "No declared files." } else { "Sin archivos declarados." },
         ),
         ideas: ideas.trim().to_owned(),
         cuerpo,
         fuentes: cambio
             .fuentes
             .iter()
-            .map(|referencia| fuente_vista(referencia))
+            .map(|referencia| fuente_vista_en(referencia, en))
             .collect(),
     }
 }
 
-fn vista_de_documento(documento: &DocIndexado, slug: &str) -> EntradaTemplate {
+fn vista_de_documento(documento: &DocIndexado, slug: &str, en: bool) -> EntradaTemplate {
     EntradaTemplate {
         titulo: documento.titulo.clone(),
+        en,
         slug: slug.into(),
         id: documento.id.clone(),
-        tipo: "Documento del proyecto".into(),
+        tipo: if en {
+            "Project document".into()
+        } else {
+            "Documento del proyecto".into()
+        },
         fecha: documento.fecha.clone(),
-        agente: documento.agente.as_deref().unwrap_or("Biblioteca").into(),
+        agente: documento
+            .agente
+            .as_deref()
+            .unwrap_or(if en { "Library" } else { "Biblioteca" })
+            .into(),
         que_hice: documento.titulo.clone(),
-        por_que: "No aplica a un documento de proyecto.".into(),
-        verificacion: "No aplica a un documento de proyecto.".into(),
+        por_que: if en {
+            "Not applicable to a project document.".into()
+        } else {
+            "No aplica a un documento de proyecto.".into()
+        },
+        verificacion: if en {
+            "Not applicable to a project document.".into()
+        } else {
+            "No aplica a un documento de proyecto.".into()
+        },
         verificacion_detalle: Vec::new(),
         conversacion: "",
-        pendiente: "Sin pendientes asociados.".into(),
+        pendiente: if en {
+            "No pending items.".into()
+        } else {
+            "Sin pendientes asociados.".into()
+        },
         archivos: documento.ruta.clone(),
-        ideas: "Sin ideas registradas.".into(),
+        ideas: if en {
+            "No ideas recorded.".into()
+        } else {
+            "Sin ideas registradas.".into()
+        },
         cuerpo: documento.cuerpo.clone(),
         fuentes: Vec::new(),
     }
 }
 
+#[allow(dead_code)]
 pub(super) fn fuente_vista(referencia: &str) -> FuenteVista {
+    fuente_vista_en(referencia, false)
+}
+
+pub(super) fn fuente_vista_en(referencia: &str, en: bool) -> FuenteVista {
     if let Some(referencia) = referencia.strip_prefix("conv:")
         && let Some((referencia_sesion, numero)) = referencia.rsplit_once("#m")
         && let Some((herramienta, sesion)) = referencia_sesion.split_once(':')
@@ -240,15 +323,27 @@ pub(super) fn fuente_vista(referencia: &str) -> FuenteVista {
     {
         let numero = numero_normalizado;
         return FuenteVista {
-            texto: format!("Mensaje {numero} de la conversación {sesion} ({herramienta})"),
+            texto: if en {
+                format!("Message {numero} of conversation {sesion} ({herramienta})")
+            } else {
+                format!("Mensaje {numero} de la conversación {sesion} ({herramienta})")
+            },
             enlace: format!("/c/{herramienta}/{sesion}#m{numero}"),
             vinculada: true,
         };
     }
     let texto = if let Some(id) = referencia.strip_prefix("acta:") {
-        format!("Acta {id}")
+        if en {
+            format!("Session record {id}")
+        } else {
+            format!("Acta {id}")
+        }
     } else if let Some(ruta) = referencia.strip_prefix("doc:") {
-        format!("Documento {ruta}")
+        if en {
+            format!("Document {ruta}")
+        } else {
+            format!("Documento {ruta}")
+        }
     } else {
         referencia.to_owned()
     };

@@ -8,10 +8,11 @@ use anyhow::{Context, Result, bail};
 
 use super::http::ProveedorHttp;
 use super::proveedor::{Proveedor, ProveedorComando, Respuesta};
-use crate::config::{Config, ConfigEscriba, ConfigPerfilEscriba};
+use crate::config::{Config, ConfigEscriba, ConfigPerfilEscriba, Idioma};
 use crate::secretos::Filtro;
 
 const ARCHIVO_PERFIL_ACTIVO: &str = "perfil_activo.txt";
+const ARCHIVO_IDIOMA_ESCRIBA: &str = "idioma_escriba.txt";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PerfilDisponible {
@@ -41,6 +42,7 @@ pub struct ResumenSelector {
     pub perfiles: Vec<PerfilDisponible>,
     pub tope_tokens_diario: u64,
     pub trabajos_simultaneos: usize,
+    pub idioma_escriba: Idioma,
     pub ultima_prueba: Option<ResultadoPruebaModelo>,
 }
 
@@ -57,6 +59,8 @@ pub struct SelectorProveedor {
     perfiles: Vec<EntradaPerfil>,
     activo: RwLock<String>,
     archivo_estado: Option<PathBuf>,
+    idioma_escriba: RwLock<Idioma>,
+    archivo_idioma: Option<PathBuf>,
     tope_tokens_diario: u64,
     trabajos_simultaneos: usize,
     ultima_prueba: RwLock<Option<ResultadoPruebaModelo>>,
@@ -68,6 +72,8 @@ impl SelectorProveedor {
             perfiles: Vec::new(),
             activo: RwLock::new(String::new()),
             archivo_estado: None,
+            idioma_escriba: RwLock::new(Idioma::Es),
+            archivo_idioma: None,
             tope_tokens_diario: 0,
             trabajos_simultaneos: 0,
             ultima_prueba: RwLock::new(None),
@@ -85,15 +91,23 @@ impl SelectorProveedor {
         }
 
         let datos = config.resolver(raiz, hogar, &config.rutas.datos);
-        let archivo_estado = datos.join("escriba").join(ARCHIVO_PERFIL_ACTIVO);
-        let activo = leer_perfil_persistido(&archivo_estado)
+        let carpeta_escriba = datos.join("escriba");
+        let archivo_estado = carpeta_escriba.join(ARCHIVO_PERFIL_ACTIVO);
+        let activo = leer_archivo_recortado(&archivo_estado)
             .filter(|guardado| entradas.iter().any(|p| p.id == *guardado))
             .unwrap_or(activo_config);
+
+        let archivo_idioma = carpeta_escriba.join(ARCHIVO_IDIOMA_ESCRIBA);
+        let idioma_inicial = leer_archivo_recortado(&archivo_idioma)
+            .and_then(|codigo| Idioma::desde_codigo(&codigo))
+            .unwrap_or(config.idioma);
 
         Ok(Self {
             perfiles: entradas,
             activo: RwLock::new(activo),
             archivo_estado: Some(archivo_estado),
+            idioma_escriba: RwLock::new(idioma_inicial),
+            archivo_idioma: Some(archivo_idioma),
             tope_tokens_diario: escriba.tope_tokens_diario,
             trabajos_simultaneos: escriba.trabajos_simultaneos,
             ultima_prueba: RwLock::new(None),
@@ -141,8 +155,29 @@ impl SelectorProveedor {
             perfiles,
             tope_tokens_diario: self.tope_tokens_diario,
             trabajos_simultaneos: self.trabajos_simultaneos,
+            idioma_escriba: self.idioma_escriba(),
             ultima_prueba,
         }
+    }
+
+    pub fn idioma_escriba(&self) -> Idioma {
+        *self
+            .idioma_escriba
+            .read()
+            .unwrap_or_else(|envenenado| envenenado.into_inner())
+    }
+
+    pub fn cambiar_idioma_escriba(&self, idioma: Idioma) -> Result<()> {
+        if let Some(ruta) = &self.archivo_idioma {
+            escribir_atomico(ruta, ARCHIVO_IDIOMA_ESCRIBA, idioma.codigo())?;
+        }
+        let mut guard = self
+            .idioma_escriba
+            .write()
+            .unwrap_or_else(|envenenado| envenenado.into_inner());
+        *guard = idioma;
+        tracing::info!(idioma = idioma.codigo(), "Idioma de salida del escriba actualizado");
+        Ok(())
     }
 
     pub fn seleccionar(&self, id: &str) -> Result<()> {
@@ -153,7 +188,7 @@ impl SelectorProveedor {
             bail!("No existe ningún perfil de escriba llamado `{id}`.");
         }
         if let Some(ruta) = &self.archivo_estado {
-            escribir_atomico(ruta, id)?;
+            escribir_atomico(ruta, ARCHIVO_PERFIL_ACTIVO, id)?;
         }
         let mut guard = self
             .activo
@@ -243,6 +278,10 @@ impl Proveedor for SelectorProveedor {
             total += entrada.proveedor.borrar_llamadas_huerfanas()?;
         }
         Ok(total)
+    }
+
+    fn idioma_override(&self) -> Option<Idioma> {
+        Some(self.idioma_escriba())
     }
 }
 
@@ -391,29 +430,29 @@ fn variable_lista(nombre: Option<&str>) -> bool {
     }
 }
 
-fn leer_perfil_persistido(ruta: &Path) -> Option<String> {
+fn leer_archivo_recortado(ruta: &Path) -> Option<String> {
     fs::read_to_string(ruta)
         .ok()
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
 }
 
-fn escribir_atomico(ruta: &Path, contenido: &str) -> Result<()> {
+fn escribir_atomico(ruta: &Path, prefijo: &str, contenido: &str) -> Result<()> {
     if let Some(padre) = ruta.parent() {
         fs::create_dir_all(padre)
             .with_context(|| format!("crear carpeta del selector de escriba {}", padre.display()))?;
     }
     let nombre = format!(
-        ".{ARCHIVO_PERFIL_ACTIVO}.{}.{}.tmp",
+        ".{prefijo}.{}.{}.tmp",
         std::process::id(),
         fastrand::u64(..)
     );
     let temporal = ruta.with_file_name(nombre);
     fs::write(&temporal, contenido)
-        .with_context(|| format!("escribir perfil temporal {}", temporal.display()))?;
+        .with_context(|| format!("escribir archivo temporal {}", temporal.display()))?;
     if let Err(error) = fs::rename(&temporal, ruta) {
         let _ = fs::remove_file(&temporal);
-        return Err(error).with_context(|| format!("guardar perfil activo en {}", ruta.display()));
+        return Err(error).with_context(|| format!("guardar estado en {}", ruta.display()));
     }
     Ok(())
 }

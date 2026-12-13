@@ -3767,3 +3767,47 @@ fn precios_http_calculan_costo_y_config_rechaza_negativos_y_selector_prueba_perf
     assert!(!prueba_fail.detalle.contains("sk-CANARIO"), "{}", prueba_fail.detalle);
     assert!(prueba_fail.detalle.contains("[secreto eliminado"), "{}", prueba_fail.detalle);
 }
+
+#[test]
+fn selector_cambia_idioma_escriba_en_caliente_y_persiste() {
+    let temporal = TempDir::new().unwrap();
+    let ruta_config = temporal.path().join("alejandria.toml");
+    fs::write(
+        &ruta_config,
+        r#"
+        idioma = "es"
+        [servidor]
+        direccion = "127.0.0.1:8090"
+        [rutas]
+        datos = "datos"
+        [vigilante]
+        intervalo_conversaciones_seg = 60
+        intervalo_documentos_min = 360
+        dias_codex = 3
+        [fuentes]
+        claude_code = "fuentes/claude"
+        codex = "fuentes/codex"
+        [exclusiones]
+        patrones = []
+        patrones_pruebas = []
+        [escriba.perfiles.alpha]
+        tipo = "openai"
+        modelo = "gpt-4o-mini"
+        url_base = "http://127.0.0.1:11434/v1"
+        "#,
+    )
+    .unwrap();
+    let config = Config::cargar(&ruta_config).unwrap();
+    let selector =
+        SelectorProveedor::desde_config(&config, temporal.path(), temporal.path()).unwrap();
+    assert_eq!(selector.idioma_escriba(), Idioma::Es);
+    assert_eq!(selector.idioma_override(), Some(Idioma::Es));
+
+    selector.cambiar_idioma_escriba(Idioma::En).unwrap();
+    assert_eq!(selector.idioma_escriba(), Idioma::En);
+    assert_eq!(selector.idioma_override(), Some(Idioma::En));
+
+    let recargado =
+        SelectorProveedor::desde_config(&config, temporal.path(), temporal.path()).unwrap();
+    assert_eq!(recargado.idioma_escriba(), Idioma::En);
+}

@@ -104,6 +104,7 @@ pub fn ruta_web_con_opciones(
         .route("/p/{slug}/revision/ficha", post(proyecto::marcar_ficha_revisada))
         .route("/escriba", get(escriba::escriba))
         .route("/escriba/perfil", post(escriba::cambiar_perfil))
+        .route("/escriba/idioma", post(escriba::cambiar_idioma_escriba))
         .route("/escriba/probar", post(escriba::probar_perfil))
         .route("/escriba/reintentar", post(escriba::reintentar_trabajos))
         .route("/tema", post(cambiar_tema))
@@ -324,6 +325,19 @@ fn inyectar_preferencias_en_html(
             .replacen(
                 "<footer><p>Biblioteca local de proyectos</p></footer>",
                 "<footer><p>Local project library</p></footer>",
+                1,
+            )
+            .replacen(">Volver a la estantería</a>", ">Back to shelf</a>", 1)
+            .replacen("<h1>No se encontró</h1>", "<h1>Not found</h1>", 1)
+            .replacen("<title>No se encontró ·", "<title>Not found ·", 1)
+            .replacen(
+                "<p>No se encontró la página solicitada.</p>",
+                "<p>The requested page was not found.</p>",
+                1,
+            )
+            .replacen(
+                "<h1>No se pudo completar la solicitud</h1>",
+                "<h1>Request could not be completed</h1>",
                 1,
             );
     }

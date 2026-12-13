@@ -11,6 +11,7 @@ use axum::response::Response;
 use chrono::NaiveDate;
 use serde::Deserialize;
 
+use crate::config::Idioma;
 use crate::documento::huella;
 use crate::servicio::herramientas::{
     EntradaProyecto, Estado, ResumenProyecto, SenalProyecto, donde_quedamos_estructurado,
@@ -21,6 +22,7 @@ use super::comun::{
     origen_local, pagina_error, proyecto_registrado, renderizar, segmento_url, segmento_valido,
     sin_marca_de_titulo, volver_a,
 };
+use super::{EstadoWeb, idioma_peticion};
 
 #[derive(Deserialize, Default)]
 pub(super) struct FiltrosQuery {
@@ -60,6 +62,7 @@ struct RecienteVista<'a> {
 #[template(path = "proyecto.html")]
 struct ProyectoTemplate<'a> {
     titulo: &'a str,
+    en: bool,
     slug: &'a str,
     ficha: Vec<&'a str>,
     resumen: &'a ResumenProyecto,
@@ -87,11 +90,13 @@ enum RevisionFicha {
 }
 
 impl RevisionFicha {
-    fn texto(&self) -> &'static str {
-        match self {
-            Self::SinFicha => "",
-            Self::Revisada => "Revisada",
-            Self::SinRevisar => "Sin revisar",
+    fn texto(&self, en: bool) -> &'static str {
+        match (self, en) {
+            (Self::SinFicha, _) => "",
+            (Self::Revisada, true) => "Reviewed",
+            (Self::Revisada, false) => "Revisada",
+            (Self::SinRevisar, true) => "Unreviewed",
+            (Self::SinRevisar, false) => "Sin revisar",
         }
     }
 }
@@ -118,15 +123,19 @@ fn revision_de_la_ficha(estado: &Estado, slug: &str) -> Result<(RevisionFicha, S
 #[template(path = "ficha.html")]
 struct FichaCompletaTemplate {
     titulo: String,
+    en: bool,
     slug: String,
     ficha: String,
 }
 
 pub(super) async fn proyecto(
-    State(estado): State<Arc<Estado>>,
+    State(web): State<EstadoWeb>,
+    encabezados: HeaderMap,
     Path(slug): Path<String>,
     query: std::result::Result<Query<FiltrosQuery>, QueryRejection>,
 ) -> Response {
+    let en = idioma_peticion(&encabezados, web.idioma_defecto) == Idioma::En;
+    let estado = Arc::clone(&web.estado);
     if !segmento_valido(&slug) {
         return no_encontrado().await;
     }
@@ -187,7 +196,11 @@ pub(super) async fn proyecto(
             entrada,
             fecha: entrada.fecha.format("%Y-%m-%d %H:%M UTC").to_string(),
             componentes: if entrada.componentes.is_empty() {
-                "Sin componentes declarados".into()
+                if en {
+                    "No components declared".into()
+                } else {
+                    "Sin componentes declarados".into()
+                }
             } else {
                 entrada.componentes.join(", ")
             },
@@ -212,6 +225,7 @@ pub(super) async fn proyecto(
     let avisos = resumen.avisos.iter().map(SenalProyecto::resumen).collect();
     renderizar(ProyectoTemplate {
         titulo: &resumen.nombre,
+        en,
         slug: &slug,
         ficha,
         resumen: &resumen,
@@ -236,7 +250,7 @@ pub(super) async fn proyecto(
                 (nombre, ruta)
             })
             .collect(),
-        revision_ficha: revision.texto(),
+        revision_ficha: revision.texto(en),
         ficha_revisada: matches!(revision, RevisionFicha::Revisada),
         huella_ficha,
     })
@@ -291,12 +305,15 @@ pub(super) async fn marcar_ficha_revisada(
 }
 
 pub(super) async fn ficha_completa(
-    State(estado): State<Arc<Estado>>,
+    State(web): State<EstadoWeb>,
+    encabezados: HeaderMap,
     Path(slug): Path<String>,
 ) -> Response {
     if !segmento_valido(&slug) {
         return no_encontrado().await;
     }
+    let en = idioma_peticion(&encabezados, web.idioma_defecto) == Idioma::En;
+    let estado = Arc::clone(&web.estado);
     let slug_buscado = slug.clone();
     let datos = en_bloqueante(move || {
         let Some(proyecto) = proyecto_registrado(&estado, &slug_buscado)? else {
@@ -307,7 +324,9 @@ pub(super) async fn ficha_completa(
     })
     .await;
     match datos {
-        Ok(Some((titulo, slug, ficha))) => renderizar(FichaCompletaTemplate { titulo, slug, ficha }),
+        Ok(Some((titulo, slug, ficha))) => {
+            renderizar(FichaCompletaTemplate { titulo, en, slug, ficha })
+        }
         Ok(None) => no_encontrado().await,
         Err(error) => error_interno("ficha completa", error),
     }

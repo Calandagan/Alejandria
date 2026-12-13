@@ -90,9 +90,10 @@ impl Escriba {
         let suyos = hechos_del_objetivo(Fase::Linea, objetivo, &hechos, proyecto)
             .with_context(|| format!("el objetivo {objetivo} no tiene hechos para armar su línea"))?;
         let refs = fuentes_de(&suyos);
+        let idioma = self.idioma_actual();
         let prompt = format!(
             "{}\n\nProyecto: {}\nMes: {}\n\nComponentes del proyecto:\n{}\n\nHechos del mes:\n{}",
-            instrucciones::linea(self.idioma),
+            instrucciones::linea(idioma),
             proyecto.nombre,
             mes.format("%Y-%m"),
             serde_json::to_string(&proyecto.componentes)?,
@@ -100,7 +101,7 @@ impl Escriba {
         );
         let (validados, uso) = completar_validado(
             &prompt,
-            instrucciones::cierre_correccion_cambio(self.idioma),
+            instrucciones::cierre_correccion_cambio(idioma),
             completar,
             |texto| validar_cambios(texto, &refs, &proyecto.componentes, mes),
         )?;

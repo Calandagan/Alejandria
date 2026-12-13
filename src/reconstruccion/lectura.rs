@@ -99,11 +99,12 @@ impl Escriba {
             }
         }
         ensure!(disponibles > 0, "ninguna fuente del lote {lote} está disponible");
+        let idioma = self.idioma_actual();
         let instrucciones =
-            prompt_lectura(self.idioma, &proyecto.componentes, &material.join("\n"));
+            prompt_lectura(idioma, &proyecto.componentes, &material.join("\n"));
         let (hechos, uso) = completar_validado(
             &instrucciones,
-            instrucciones::cierre_correccion_cambio(self.idioma),
+            instrucciones::cierre_correccion_cambio(idioma),
             completar,
             |texto| validar_hechos(texto, &referencias, &proyecto.componentes, lote),
         )?;

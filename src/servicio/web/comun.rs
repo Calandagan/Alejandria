@@ -8,7 +8,20 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use serde::Deserialize;
 
+use crate::modelo::Origen;
+use crate::servicio::herramientas::origen_texto;
 pub(super) use crate::servicio::herramientas::proyecto_registrado;
+
+pub(super) fn origen_en(origen: &Origen, en: bool) -> &'static str {
+    if !en {
+        return origen_texto(origen);
+    }
+    match origen {
+        Origen::Acta => "session record",
+        Origen::SinActa => "no session record",
+        Origen::Reconstruido => "rebuilt",
+    }
+}
 
 /// Autor de lo que se escribe desde la página, en el historial de la biblioteca.
 pub(super) const AUTOR_WEB: &str = "usuario (web)";

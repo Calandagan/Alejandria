@@ -26,7 +26,7 @@ use alejandria::reconstruccion;
 use alejandria::secretos::Filtro;
 
 #[derive(Parser)]
-#[command(name = "alejandria", about = "Biblioteca local de documentación de proyectos")]
+#[command(name = "alejandria", about = "Local project documentation library and MCP memory")]
 struct Cli {
     #[command(subcommand)]
     comando: Comando,
@@ -34,42 +34,42 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Comando {
-    /// Inicia la biblioteca, el servidor HTTP y sus trabajadores.
+    /// Start the library, HTTP server (MCP + Web UI), watcher, and scribe workers.
     Servir,
-    /// Reconstruye el índice a partir de la biblioteca y sus documentos.
+    /// Rebuild the SQLite FTS5 index from the library and project documents.
     Reindexar,
-    /// Copia todas las conversaciones pasadas de las ubicaciones de los proyectos, no solo las recientes.
+    /// Import all past conversations across project locations (not only recent ones).
     Importar,
-    /// Genera la ficha actual de un proyecto.
+    /// Generate or refresh a project's card (`FICHA.md`).
     Ficha { slug: String },
-    /// Muestra la cola de trabajo y el uso del día.
+    /// Show the scribe queue, errors, active profile, and today's token usage.
     Estado,
-    /// Reabre trabajos en error por id de acta/objetivo, o todos con `--todos`.
+    /// Reopen failed jobs by record/objective id, or all with `--todos`.
     Reintentar {
         #[arg(value_name = "ID")]
         id: Option<String>,
         #[arg(long, conflicts_with = "id")]
         todos: bool,
-        /// Limita los trabajos reabiertos a un proyecto concreto.
+        /// Limit reopened jobs to a specific project slug.
         #[arg(long, value_name = "SLUG")]
         proyecto: Option<String>,
     },
-    /// Reconstruye la historia de un proyecto: estima el costo, aprueba un presupuesto o muestra el progreso.
+    /// Rebuild project history: estimate token cost, approve a budget, or inspect progress.
     Reconstruir {
         slug: String,
-        /// Arma el inventario y los lotes, y muestra la estimación de tokens.
+        /// Build inventory and batches and print the token cost estimate.
         #[arg(long)]
         estimar: bool,
-        /// Aprueba la reconstrucción con este presupuesto de tokens.
+        /// Approve history reconstruction with this total token budget.
         #[arg(long, value_name = "TOKENS", conflicts_with = "estimar")]
         aprobar: Option<u64>,
-        /// Borra lo escrito por la reconstrucción anterior antes de estimar de nuevo.
+        /// Clear previous rebuilt output before re-estimating.
         #[arg(long, requires = "estimar")]
         rehacer: bool,
     },
-    /// Lista los perfiles de modelo del escriba o cambia el perfil activo.
+    /// List configured scribe model profiles or switch the active profile.
     Modelo {
-        /// Identificador del perfil definido en `[escriba.perfiles]`. Si se omite, lista los disponibles.
+        /// Profile id defined under `[escriba.perfiles]`. Omit to list available profiles.
         #[arg(value_name = "PERFIL")]
         perfil: Option<String>,
     },

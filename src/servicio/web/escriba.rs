@@ -32,6 +32,12 @@ pub(super) struct FormularioReintento {
     proyecto: String,
 }
 
+#[derive(Deserialize, Default)]
+pub(super) struct FormularioIdiomaEscriba {
+    #[serde(default)]
+    idioma: String,
+}
+
 struct PerfilVista {
     id: String,
     etiqueta: String,
@@ -57,6 +63,7 @@ struct EscribaTemplate {
     titulo: &'static str,
     en: bool,
     configurado: bool,
+    idioma_escriba_en: bool,
     perfil_activo_nombre: String,
     perfil_activo_id: String,
     perfil_activo_tipo: String,
@@ -111,6 +118,7 @@ pub(super) async fn escriba(
             perfiles: Vec::new(),
             tope_tokens_diario: 0,
             trabajos_simultaneos: 0,
+            idioma_escriba: web.idioma_defecto,
             ultima_prueba: None,
         });
 
@@ -202,6 +210,7 @@ pub(super) async fn escriba(
         titulo: if en { "Scribe" } else { "Escriba" },
         en,
         configurado: resumen.configurado,
+        idioma_escriba_en: resumen.idioma_escriba == Idioma::En,
         perfil_activo_nombre,
         perfil_activo_id,
         perfil_activo_tipo,
@@ -258,6 +267,44 @@ pub(super) async fn cambiar_perfil(
             StatusCode::BAD_REQUEST,
             "El perfil solicitado no existe o el escriba no está configurado.",
         );
+    }
+    volver_a("/escriba")
+}
+
+pub(super) async fn cambiar_idioma_escriba(
+    State(web): State<EstadoWeb>,
+    encabezados: HeaderMap,
+    formulario: Result<Form<FormularioIdiomaEscriba>, FormRejection>,
+) -> Response {
+    if !origen_local(&encabezados) {
+        return pagina_error(
+            StatusCode::FORBIDDEN,
+            "La petición no viene de una página de esta biblioteca.",
+        );
+    }
+    let Form(datos) = match formulario {
+        Ok(datos) => datos,
+        Err(_) => {
+            return pagina_error(
+                StatusCode::BAD_REQUEST,
+                "No se pudo leer el idioma solicitado.",
+            );
+        }
+    };
+    let Some(idioma) = Idioma::desde_codigo(&datos.idioma) else {
+        return pagina_error(
+            StatusCode::BAD_REQUEST,
+            "El idioma solicitado para el escriba no es válido.",
+        );
+    };
+    let Some(selector) = web.selector_escriba else {
+        return pagina_error(
+            StatusCode::BAD_REQUEST,
+            "El escriba no está configurado en esta vista.",
+        );
+    };
+    if let Err(error) = en_bloqueante(move || selector.cambiar_idioma_escriba(idioma)).await {
+        return error_interno("cambiar idioma del escriba", error);
     }
     volver_a("/escriba")
 }

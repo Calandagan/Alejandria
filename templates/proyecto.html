@@ -1,29 +1,29 @@
 {% extends "base.html" %}
 {% block contenido %}
   <div class="proyecto-cabecera">
-    <p class="miga"><a href="/">Volver a la estantería</a></p>
+    <p class="miga"><a href="/">{% if en %}Back to shelf{% else %}Volver a la estantería{% endif %}</a></p>
     <div class="proyecto-titulo-fila">
       <h1>{{ titulo }}</h1>
       <p class="slug-chip">Slug: {{ slug }}</p>
     </div>
 
     <section aria-labelledby="historia-titulo">
-      <h2 id="historia-titulo">Historia reconstruida</h2>
+      <h2 id="historia-titulo">{% if en %}Rebuilt history{% else %}Historia reconstruida{% endif %}</h2>
       <div class="historia-barra">
         <div class="historia-subnav">
-          <span class="subnav-activo" aria-current="page">Dónde quedamos</span>
+          <span class="subnav-activo" aria-current="page">{% if en %}Where we left off{% else %}Dónde quedamos{% endif %}</span>
           <ul>
             <li><a href="/p/{{ slug }}/ideas">Ideas</a></li>
-            <li><a href="/p/{{ slug }}/decisiones">Decisiones</a></li>
+            <li><a href="/p/{{ slug }}/decisiones">{% if en %}Decisions{% else %}Decisiones{% endif %}</a></li>
           </ul>
         </div>
         <div class="historia-componentes">
-          <h3>Componentes</h3>
+          <h3>{% if en %}Components{% else %}Componentes{% endif %}</h3>
           <ul>
             {% for (nombre, ruta) in componentes %}
               <li><a href="/p/{{ slug }}/componente/{{ ruta }}">{{ nombre }}</a></li>
             {% else %}
-              <li class="vacio">Sin páginas de componentes todavía.</li>
+              <li class="vacio">{% if en %}No component pages yet.{% else %}Sin páginas de componentes todavía.{% endif %}</li>
             {% endfor %}
           </ul>
         </div>
@@ -33,34 +33,34 @@
 
   <div class="proyecto-malla">
     <section aria-labelledby="donde-titulo">
-      <h2 id="donde-titulo">Dónde quedamos</h2>
+      <h2 id="donde-titulo">{% if en %}Where we left off{% else %}Dónde quedamos{% endif %}</h2>
 
       <div class="donde-principal">
         <div class="tarjeta tarjeta-ficha">
           <div class="tarjeta-head">
-            <h3>Ficha</h3>
-            <p class="enlace-sec"><a href="/p/{{ slug }}/ficha">Ver ficha completa</a></p>
+            <h3>{% if en %}Card{% else %}Ficha{% endif %}</h3>
+            <p class="enlace-sec"><a href="/p/{{ slug }}/ficha">{% if en %}View full card{% else %}Ver ficha completa{% endif %}</a></p>
           </div>
           <ul>
-            {% for linea in ficha %}<li class="texto">{{ linea }}</li>{% else %}<li class="vacio">Sin ficha todavía.</li>{% endfor %}
+            {% for linea in ficha %}<li class="texto">{{ linea }}</li>{% else %}<li class="vacio">{% if en %}No card yet.{% else %}Sin ficha todavía.{% endif %}</li>{% endfor %}
           </ul>
         </div>
 
         <div class="tarjeta tarjeta-recientes">
-          <h3>Últimos cambios</h3>
+          <h3>{% if en %}Recent changes{% else %}Últimos cambios{% endif %}</h3>
           <ul>
             {% for reciente in recientes %}
               <li>
-                <div class="reciente-titulo"><a href="/e/{{ slug }}/{{ reciente.entrada.id }}">{{ reciente.entrada.titulo }}</a>{% if reciente.entrada.origen == "reconstruido" %} <span class="estado">reconstruido</span>{% endif %}</div>
+                <div class="reciente-titulo"><a href="/e/{{ slug }}/{{ reciente.entrada.id }}">{{ reciente.entrada.titulo }}</a>{% if reciente.entrada.origen == "reconstruido" %} <span class="estado">{% if en %}rebuilt{% else %}reconstruido{% endif %}</span>{% endif %}</div>
                 {% for (nombre, valor) in reciente.campos %}
                   <div class="reciente-campo">{{ nombre }}: {{ valor }}</div>
                 {% endfor %}
               </li>
             {% else %}
-              <li class="vacio">Sin cambios registrados.</li>
+              <li class="vacio">{% if en %}No changes recorded.{% else %}Sin cambios registrados.{% endif %}</li>
             {% endfor %}
             {% if resumen.cambios_omitidos > 0 %}
-              <li class="vacio">Cambios más antiguos omitidos por el tamaño: {{ resumen.cambios_omitidos }}.</li>
+              <li class="vacio">{% if en %}Older changes omitted for size{% else %}Cambios más antiguos omitidos por el tamaño{% endif %}: {{ resumen.cambios_omitidos }}.</li>
             {% endif %}
           </ul>
         </div>
@@ -69,37 +69,37 @@
       <div class="donde-rail">
         {% if !revision_ficha.is_empty() %}
           <div class="tarjeta tarjeta-revision{% if ficha_revisada %} tarjeta-revision-ok{% endif %}">
-            <p class="revision-fila">Revisión de la ficha: <span class="estado">{{ revision_ficha }}</span></p>
+            <p class="revision-fila">{% if en %}Card review{% else %}Revisión de la ficha{% endif %}: <span class="estado">{{ revision_ficha }}</span></p>
             {% if !ficha_revisada %}
               <form method="post" action="/p/{{ slug }}/revision/ficha">
                 <input type="hidden" name="huella" value="{{ huella_ficha }}">
-                <button type="submit" class="btn-primario">Marcar la ficha como revisada</button>
+                <button type="submit" class="btn-primario">{% if en %}Mark card as reviewed{% else %}Marcar la ficha como revisada{% endif %}</button>
               </form>
             {% endif %}
           </div>
         {% endif %}
 
         <div class="tarjeta tarjeta-aviso{% if avisos.is_empty() && resumen.avisos_omitidos == 0 %} tarjeta-aviso-limpio{% endif %}">
-          <h3>Avisos</h3>
+          <h3>{% if en %}Warnings{% else %}Avisos{% endif %}</h3>
           <ul>
             {% if resumen.avisos_omitidos > 0 %}
-              <li>Avisos más antiguos omitidos: {{ resumen.avisos_omitidos }}.</li>
+              <li>{% if en %}Older warnings omitted{% else %}Avisos más antiguos omitidos{% endif %}: {{ resumen.avisos_omitidos }}.</li>
             {% endif %}
             {% for aviso in avisos %}
               <li>{{ aviso }}</li>
             {% else %}
-              <li class="vacio">Sin errores del escriba.</li>
+              <li class="vacio">{% if en %}No scribe errors.{% else %}Sin errores del escriba.{% endif %}</li>
             {% endfor %}
           </ul>
         </div>
 
         <div class="tarjeta tarjeta-rail">
-          <h3>Pendiente</h3>
+          <h3>{% if en %}Pending{% else %}Pendiente{% endif %}</h3>
           <ul>
             {% for pendiente in pendientes %}
               <li>{{ pendiente }}</li>
             {% else %}
-              <li class="vacio">Nada pendiente en los últimos cambios.</li>
+              <li class="vacio">{% if en %}Nothing pending in recent changes.{% else %}Nada pendiente en los últimos cambios.{% endif %}</li>
             {% endfor %}
           </ul>
         </div>
@@ -110,10 +110,10 @@
             {% for idea in ideas %}
               <li>{{ idea }}</li>
             {% else %}
-              <li class="vacio">Sin ideas en los últimos cambios.</li>
+              <li class="vacio">{% if en %}No ideas in recent changes.{% else %}Sin ideas en los últimos cambios.{% endif %}</li>
             {% endfor %}
             {% if resumen.ideas_omitidas > 0 %}
-              <li class="vacio">Ideas más antiguas omitidas por el tamaño: {{ resumen.ideas_omitidas }}.</li>
+              <li class="vacio">{% if en %}Older ideas omitted for size{% else %}Ideas más antiguas omitidas por el tamaño{% endif %}: {{ resumen.ideas_omitidas }}.</li>
             {% endif %}
           </ul>
         </div>
@@ -122,26 +122,26 @@
 
     <section aria-labelledby="filtros-titulo">
       <div class="tarjeta">
-        <h2 id="filtros-titulo">Filtrar la línea de tiempo</h2>
+        <h2 id="filtros-titulo">{% if en %}Filter timeline{% else %}Filtrar la línea de tiempo{% endif %}</h2>
         <form method="get" action="/p/{{ slug }}" class="filtros">
-          <label>Agente <input type="search" name="agente" value="{{ filtros.agente }}"></label>
-          <label>Componente <input type="search" name="componente" value="{{ filtros.componente }}"></label>
-          <label>Origen <input type="search" name="origen" value="{{ filtros.origen }}"></label>
-          <label>Verificación <input type="search" name="verificacion" value="{{ filtros.verificacion }}"></label>
-          <label>Desde <input type="date" name="desde" value="{{ filtros.desde }}"></label>
-          <label>Hasta <input type="date" name="hasta" value="{{ filtros.hasta }}"></label>
+          <label>{% if en %}Agent{% else %}Agente{% endif %} <input type="search" name="agente" value="{{ filtros.agente }}"></label>
+          <label>{% if en %}Component{% else %}Componente{% endif %} <input type="search" name="componente" value="{{ filtros.componente }}"></label>
+          <label>{% if en %}Origin{% else %}Origen{% endif %} <input type="search" name="origen" value="{{ filtros.origen }}"></label>
+          <label>{% if en %}Verification{% else %}Verificación{% endif %} <input type="search" name="verificacion" value="{{ filtros.verificacion }}"></label>
+          <label>{% if en %}From{% else %}Desde{% endif %} <input type="date" name="desde" value="{{ filtros.desde }}"></label>
+          <label>{% if en %}To{% else %}Hasta{% endif %} <input type="date" name="hasta" value="{{ filtros.hasta }}"></label>
           <div class="filtros-acciones">
-            <button type="submit" class="btn-primario">Aplicar filtros</button>
-            <a href="/p/{{ slug }}">Quitar filtros</a>
+            <button type="submit" class="btn-primario">{% if en %}Apply filters{% else %}Aplicar filtros{% endif %}</button>
+            <a href="/p/{{ slug }}">{% if en %}Clear filters{% else %}Quitar filtros{% endif %}</a>
           </div>
         </form>
       </div>
     </section>
 
     <section aria-labelledby="linea-titulo">
-      <h2 id="linea-titulo">Línea de tiempo</h2>
+      <h2 id="linea-titulo">{% if en %}Timeline{% else %}Línea de tiempo{% endif %}</h2>
       {% if sin_entradas %}
-        <div class="tarjeta"><p class="vacio">No hay entradas que coincidan con estos filtros.</p></div>
+        <div class="tarjeta"><p class="vacio">{% if en %}No entries match these filters.{% else %}No hay entradas que coincidan con estos filtros.{% endif %}</p></div>
       {% else %}
         <ol class="linea-tiempo">
           {% for vista in entradas %}
@@ -150,25 +150,25 @@
               <article class="entrada">
                 <h3><a href="/e/{{ slug }}/{{ entrada.id }}">{{ entrada.titulo }} · {{ vista.fecha }}</a></h3>
                 <div class="entrada-meta">
-                  {% if entrada.pendiente_de_procesar %}<p class="estado">Pendiente de procesar</p>{% endif %}
-                  <p class="meta-mono">Identificador: {{ entrada.id }}</p>
-                  <p class="meta-mono">Ubicación: <span class="texto">{{ vista.ubicacion }}</span></p>
-                  <p>Agente: {{ entrada.agente }}</p>
-                  <p>Componentes: {{ vista.componentes }}</p>
-                  <p>Origen: {{ entrada.origen }}</p>
+                  {% if entrada.pendiente_de_procesar %}<p class="estado">{% if en %}Pending processing{% else %}Pendiente de procesar{% endif %}</p>{% endif %}
+                  <p class="meta-mono">{% if en %}Identifier{% else %}Identificador{% endif %}: {{ entrada.id }}</p>
+                  <p class="meta-mono">{% if en %}Location{% else %}Ubicación{% endif %}: <span class="texto">{{ vista.ubicacion }}</span></p>
+                  <p>{% if en %}Agent{% else %}Agente{% endif %}: {{ entrada.agente }}</p>
+                  <p>{% if en %}Components{% else %}Componentes{% endif %}: {{ vista.componentes }}</p>
+                  <p>{% if en %}Origin{% else %}Origen{% endif %}: {{ entrada.origen }}</p>
                 </div>
                 {% if entrada.pendiente_de_procesar %}
                   <div class="entrada-detalle">
-                    <p>Qué hizo: <span class="texto">{{ entrada.que_hice }}</span></p>
-                    <p>Por qué: <span class="texto">{{ entrada.por_que }}</span></p>
+                    <p>{% if en %}What was done{% else %}Qué hizo{% endif %}: <span class="texto">{{ entrada.que_hice }}</span></p>
+                    <p>{% if en %}Why{% else %}Por qué{% endif %}: <span class="texto">{{ entrada.por_que }}</span></p>
                   </div>
                 {% else if !vista.que_hice.is_empty() || !vista.por_que.is_empty() %}
                   <div class="entrada-detalle">
-                    <p>Qué hizo: <span class="texto">{{ vista.que_hice }}</span></p>
-                    <p>Por qué: <span class="texto">{{ vista.por_que }}</span></p>
+                    <p>{% if en %}What was done{% else %}Qué hizo{% endif %}: <span class="texto">{{ vista.que_hice }}</span></p>
+                    <p>{% if en %}Why{% else %}Por qué{% endif %}: <span class="texto">{{ vista.por_que }}</span></p>
                   </div>
                 {% endif %}
-                <p class="verificacion-pie">Verificación: <span class="texto">{{ vista.verificacion }}</span></p>
+                <p class="verificacion-pie">{% if en %}Verification{% else %}Verificación{% endif %}: <span class="texto">{{ vista.verificacion }}</span></p>
               </article>
             </li>
           {% endfor %}
