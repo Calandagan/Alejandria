@@ -2,12 +2,14 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
+use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 
 use super::http::ProveedorHttp;
 use super::proveedor::{Proveedor, ProveedorComando, Respuesta};
 use crate::config::{Config, ConfigEscriba, ConfigPerfilEscriba};
+use crate::secretos::Filtro;
 
 const ARCHIVO_PERFIL_ACTIVO: &str = "perfil_activo.txt";
 
@@ -23,12 +25,23 @@ pub struct PerfilDisponible {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResultadoPruebaModelo {
+    pub perfil_id: String,
+    pub ok: bool,
+    pub duracion_ms: u64,
+    pub tokens_entrada: u64,
+    pub tokens_salida: u64,
+    pub detalle: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResumenSelector {
     pub configurado: bool,
     pub perfil_activo: Option<String>,
     pub perfiles: Vec<PerfilDisponible>,
     pub tope_tokens_diario: u64,
     pub trabajos_simultaneos: usize,
+    pub ultima_prueba: Option<ResultadoPruebaModelo>,
 }
 
 struct EntradaPerfil {
@@ -46,6 +59,7 @@ pub struct SelectorProveedor {
     archivo_estado: Option<PathBuf>,
     tope_tokens_diario: u64,
     trabajos_simultaneos: usize,
+    ultima_prueba: RwLock<Option<ResultadoPruebaModelo>>,
 }
 
 impl SelectorProveedor {
@@ -56,6 +70,7 @@ impl SelectorProveedor {
             archivo_estado: None,
             tope_tokens_diario: 0,
             trabajos_simultaneos: 0,
+            ultima_prueba: RwLock::new(None),
         }
     }
 
@@ -81,6 +96,7 @@ impl SelectorProveedor {
             archivo_estado: Some(archivo_estado),
             tope_tokens_diario: escriba.tope_tokens_diario,
             trabajos_simultaneos: escriba.trabajos_simultaneos,
+            ultima_prueba: RwLock::new(None),
         })
     }
 
@@ -114,12 +130,18 @@ impl SelectorProveedor {
                 activo: activo_actual.as_deref() == Some(entrada.id.as_str()),
             })
             .collect();
+        let ultima_prueba = self
+            .ultima_prueba
+            .read()
+            .unwrap_or_else(|envenenado| envenenado.into_inner())
+            .clone();
         ResumenSelector {
             configurado: self.esta_configurado(),
             perfil_activo: activo_actual,
             perfiles,
             tope_tokens_diario: self.tope_tokens_diario,
             trabajos_simultaneos: self.trabajos_simultaneos,
+            ultima_prueba,
         }
     }
 
@@ -140,6 +162,54 @@ impl SelectorProveedor {
         *guard = id.to_owned();
         tracing::info!(perfil = id, "Perfil activo del escriba actualizado");
         Ok(())
+    }
+
+    pub fn probar_perfil(&self, id: &str) -> Result<ResultadoPruebaModelo> {
+        let Some(entrada) = self.perfiles.iter().find(|entrada| entrada.id == id) else {
+            bail!("No existe ningún perfil de escriba llamado `{id}`.");
+        };
+        let proveedor = Arc::clone(&entrada.proveedor);
+        let inicio = Instant::now();
+        let outcome = proveedor.completar("Reply with OK.");
+        let duracion_ms = u64::try_from(inicio.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let resultado = match outcome {
+            Ok(resp) => {
+                let detalle = recorte_filtrado(&resp.texto, 240);
+                ResultadoPruebaModelo {
+                    perfil_id: id.to_owned(),
+                    ok: true,
+                    duracion_ms,
+                    tokens_entrada: resp.uso.tokens_entrada,
+                    tokens_salida: resp.uso.tokens_salida,
+                    detalle: if detalle.is_empty() {
+                        "OK".to_owned()
+                    } else {
+                        detalle
+                    },
+                }
+            }
+            Err(error) => ResultadoPruebaModelo {
+                perfil_id: id.to_owned(),
+                ok: false,
+                duracion_ms,
+                tokens_entrada: 0,
+                tokens_salida: 0,
+                detalle: recorte_filtrado(&format!("{error:#}"), 240),
+            },
+        };
+        let mut guard = self
+            .ultima_prueba
+            .write()
+            .unwrap_or_else(|envenenado| envenenado.into_inner());
+        *guard = Some(resultado.clone());
+        Ok(resultado)
+    }
+
+    pub fn ultima_prueba(&self) -> Option<ResultadoPruebaModelo> {
+        self.ultima_prueba
+            .read()
+            .unwrap_or_else(|envenenado| envenenado.into_inner())
+            .clone()
     }
 
     fn proveedor_activo(&self) -> Option<Arc<dyn Proveedor>> {
@@ -227,6 +297,8 @@ fn entrada_desde_config(
             api_key_env,
             limite_seg,
             max_tokens,
+            precio_entrada_1m,
+            precio_salida_1m,
         } => {
             let proveedor = ProveedorHttp::desde_openai(
                 modelo.clone(),
@@ -234,7 +306,8 @@ fn entrada_desde_config(
                 api_key_env.clone(),
                 limite_seg.unwrap_or(escriba.limite_seg),
                 *max_tokens,
-            );
+            )
+            .con_precios(*precio_entrada_1m, *precio_salida_1m);
             EntradaPerfil {
                 id: id.to_owned(),
                 etiqueta: etiqueta.clone().unwrap_or_else(|| modelo.clone()),
@@ -251,6 +324,8 @@ fn entrada_desde_config(
             api_key_env,
             limite_seg,
             max_tokens,
+            precio_entrada_1m,
+            precio_salida_1m,
         } => {
             let proveedor = ProveedorHttp::desde_anthropic(
                 modelo.clone(),
@@ -258,7 +333,8 @@ fn entrada_desde_config(
                 api_key_env.clone(),
                 limite_seg.unwrap_or(escriba.limite_seg),
                 *max_tokens,
-            );
+            )
+            .con_precios(*precio_entrada_1m, *precio_salida_1m);
             EntradaPerfil {
                 id: id.to_owned(),
                 etiqueta: etiqueta.clone().unwrap_or_else(|| modelo.clone()),
@@ -275,6 +351,8 @@ fn entrada_desde_config(
             api_key_env,
             limite_seg,
             max_tokens,
+            precio_entrada_1m,
+            precio_salida_1m,
         } => {
             let proveedor = ProveedorHttp::desde_gemini(
                 modelo.clone(),
@@ -282,7 +360,8 @@ fn entrada_desde_config(
                 api_key_env.clone(),
                 limite_seg.unwrap_or(escriba.limite_seg),
                 *max_tokens,
-            );
+            )
+            .con_precios(*precio_entrada_1m, *precio_salida_1m);
             EntradaPerfil {
                 id: id.to_owned(),
                 etiqueta: etiqueta.clone().unwrap_or_else(|| modelo.clone()),
@@ -293,6 +372,16 @@ fn entrada_desde_config(
             }
         }
     }
+}
+
+fn recorte_filtrado(texto: &str, tope: usize) -> String {
+    let filtrada = Filtro::nuevo().filtrar(texto).texto;
+    let limpia = filtrada.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut recorte: String = limpia.chars().take(tope).collect();
+    if limpia.chars().count() > tope {
+        recorte.push('…');
+    }
+    recorte
 }
 
 fn variable_lista(nombre: Option<&str>) -> bool {

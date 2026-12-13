@@ -27,6 +27,7 @@ fn fixture(nombre: &str) -> PathBuf {
 
 fn config(datos: &Path, patrones: Vec<String>) -> Config {
     Config {
+        idioma: alejandria::config::Idioma::Es,
         servidor: ConfigServidor {
             direccion: "127.0.0.1:0".to_owned(),
             token_env: None,

@@ -15,16 +15,17 @@ use crate::escriba::notario::{
     LIMITE_FICHA, citas_en, quitar_envoltorio_codigo, validar_ficha, validar_redaccion,
 };
 use crate::escriba::proveedor::Respuesta;
-use crate::escriba::{CIERRE_CORRECCION_FICHA, Escriba, completar_validado, instrucciones, uso_vacio};
+use crate::escriba::{Escriba, completar_validado, instrucciones, uso_vacio};
 use crate::indice::Uso;
 use crate::modelo::{Origen, PaginaComponente};
 use crate::proyectos::ProyectoConfig;
 use crate::servicio::herramientas::{doc_de_componente, doc_de_ficha};
 
 /// Secciones de la página de un componente, en el orden en que deben aparecer.
-const SECCIONES_PAGINA: [&str; 3] = ["## Qué es", "## Estado actual", "## Historia"];
-const CIERRE_CORRECCION_PAGINA: &str =
-    "Corrígela y devuelve solo la página en Markdown, sin bloque de código ni texto adicional.";
+const SECCIONES_PAGINA: [[&str; 3]; 2] = [
+    ["## Qué es", "## Estado actual", "## Historia"],
+    ["## What it is", "## Current state", "## History"],
+];
 /// Hasta cuánto antes de la última actualización de una página sigue contando un cambio como
 /// pendiente. Deja fuera la historia vieja (la que armó la reconstrucción) y acota la lista de
 /// `incorporados`, que solo guarda ids dentro de esta ventana.
@@ -53,17 +54,19 @@ impl Escriba {
         let refs = fuentes_de(&entran);
         let mut prompt = format!(
             "{}\n\nProyecto: {}\nComponente: {componente}\n",
-            instrucciones::COMPONENTE,
+            instrucciones::componente(self.idioma),
             proyecto.nombre
         );
         if fuera > 0 {
             let _ = writeln!(prompt, "Hechos anteriores que no caben y quedaron fuera: {fuera}");
         }
         let _ = write!(prompt, "\nHechos del componente:\n{}", hechos_en_texto(&entran));
-        let (texto, uso) =
-            completar_validado(&prompt, CIERRE_CORRECCION_PAGINA, completar, |texto| {
-                validar_pagina_componente(texto, &refs)
-            })?;
+        let (texto, uso) = completar_validado(
+            &prompt,
+            instrucciones::cierre_correccion_pagina(self.idioma),
+            completar,
+            |texto| validar_pagina_componente(texto, &refs),
+        )?;
         let pagina = PaginaComponente {
             proyecto: proyecto.slug.clone(),
             componente: componente.to_owned(),
@@ -127,7 +130,7 @@ impl Escriba {
         }
         let mut prompt = format!(
             "{}\n\nProyecto: {}\nComponente: {componente}\n\nPágina actual:\n{}\n\nCambios nuevos:\n",
-            instrucciones::ACTUALIZAR_COMPONENTE,
+            instrucciones::actualizar_componente(self.idioma),
             proyecto.nombre,
             cuerpo.trim()
         );
@@ -141,10 +144,12 @@ impl Escriba {
                 texto.trim()
             );
         }
-        let (texto, uso) =
-            completar_validado(&prompt, CIERRE_CORRECCION_PAGINA, completar, |texto| {
-                validar_pagina_componente(texto, &refs)
-            })?;
+        let (texto, uso) = completar_validado(
+            &prompt,
+            instrucciones::cierre_correccion_pagina(self.idioma),
+            completar,
+            |texto| validar_pagina_componente(texto, &refs),
+        )?;
 
         // Los incorporados son los de antes más los recién enviados, pero solo los que siguen
         // dentro de la ventana contada desde el corte: más viejos nunca vuelven a ser pendientes.
@@ -214,17 +219,19 @@ impl Escriba {
         refs.extend(paginas.iter().flat_map(|(pagina, _)| pagina.fuentes.iter().cloned()));
         let mut prompt = format!(
             "{}\n\nProyecto: {}\n\nPáginas de los componentes:\n{texto_paginas}",
-            instrucciones::FICHA_RECONSTRUIDA,
+            instrucciones::ficha_reconstruida(self.idioma),
             proyecto.nombre
         );
         if fuera > 0 {
             let _ = writeln!(prompt, "Hechos de estado anteriores que no caben y quedaron fuera: {fuera}");
         }
         let _ = write!(prompt, "\nHechos de estado:\n{}", hechos_en_texto(&entran));
-        let (texto, uso) =
-            completar_validado(&prompt, CIERRE_CORRECCION_FICHA, completar, |texto| {
-                validar_ficha(texto, &refs)
-            })?;
+        let (texto, uso) = completar_validado(
+            &prompt,
+            instrucciones::cierre_correccion_ficha(self.idioma),
+            completar,
+            |texto| validar_ficha(texto, &refs),
+        )?;
         self.biblioteca
             .guardar_ficha(&proyecto.slug, &texto, &self.proveedor.nombre())?;
         let documento = doc_de_ficha(&proyecto.slug, &texto);
@@ -296,18 +303,32 @@ pub fn validar_pagina_componente(texto: &str, refs: &HashSet<String>) -> Result<
         largo <= LIMITE_FICHA,
         "la página supera el máximo de {LIMITE_FICHA} caracteres (tiene {largo})"
     );
-    // Línea (desde 0) del título de cada sección.
-    let mut anterior = None;
-    for seccion in SECCIONES_PAGINA {
-        let Some(linea) = texto.lines().position(|linea| linea.trim_end() == seccion) else {
-            bail!("la página no contiene la sección «{seccion}»");
-        };
-        ensure!(
-            anterior.is_none_or(|previa| previa < linea),
-            "las secciones de la página deben ir en este orden: {}",
-            SECCIONES_PAGINA.join(", ")
+    // Línea (desde 0) del título de cada sección, en español o en inglés.
+    let mut validado = false;
+    for grupo in SECCIONES_PAGINA {
+        let posiciones: Vec<Option<usize>> = grupo
+            .iter()
+            .map(|seccion| texto.lines().position(|linea| linea.trim_end() == *seccion))
+            .collect();
+        if posiciones.iter().all(Option::is_some) {
+            let mut anterior = None;
+            for linea in posiciones.into_iter().flatten() {
+                ensure!(
+                    anterior.is_none_or(|previa| previa < linea),
+                    "las secciones de la página deben ir en este orden: {}",
+                    grupo.join(", ")
+                );
+                anterior = Some(linea);
+            }
+            validado = true;
+            break;
+        }
+    }
+    if !validado {
+        bail!(
+            "la página no contiene las secciones esperadas ({})",
+            SECCIONES_PAGINA[0].join(", ")
         );
-        anterior = Some(linea);
     }
     validar_redaccion(&texto, refs).map_err(anyhow::Error::msg)?;
     Ok(texto)

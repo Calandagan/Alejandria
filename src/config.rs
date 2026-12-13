@@ -7,8 +7,35 @@ use serde::Deserialize;
 
 use crate::escriba::proveedor::FormatoSalida;
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Idioma {
+    En,
+    #[default]
+    Es,
+}
+
+impl Idioma {
+    pub fn codigo(self) -> &'static str {
+        match self {
+            Self::En => "en",
+            Self::Es => "es",
+        }
+    }
+
+    pub fn desde_codigo(codigo: &str) -> Option<Self> {
+        match codigo.trim().to_ascii_lowercase().as_str() {
+            "en" => Some(Self::En),
+            "es" => Some(Self::Es),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize)]
 pub struct Config {
+    #[serde(default)]
+    pub idioma: Idioma,
     pub servidor: ConfigServidor,
     pub rutas: ConfigRutas,
     pub vigilante: ConfigVigilante,
@@ -18,7 +45,7 @@ pub struct Config {
     pub escriba: Option<ConfigEscriba>,
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(tag = "tipo", rename_all = "snake_case")]
 pub enum ConfigPerfilEscriba {
     Comando {
@@ -48,6 +75,10 @@ pub enum ConfigPerfilEscriba {
         limite_seg: Option<u64>,
         #[serde(default)]
         max_tokens: Option<u32>,
+        #[serde(default)]
+        precio_entrada_1m: Option<f64>,
+        #[serde(default)]
+        precio_salida_1m: Option<f64>,
     },
     Anthropic {
         #[serde(default)]
@@ -61,6 +92,10 @@ pub enum ConfigPerfilEscriba {
         limite_seg: Option<u64>,
         #[serde(default)]
         max_tokens: Option<u32>,
+        #[serde(default)]
+        precio_entrada_1m: Option<f64>,
+        #[serde(default)]
+        precio_salida_1m: Option<f64>,
     },
     Gemini {
         #[serde(default)]
@@ -74,6 +109,10 @@ pub enum ConfigPerfilEscriba {
         limite_seg: Option<u64>,
         #[serde(default)]
         max_tokens: Option<u32>,
+        #[serde(default)]
+        precio_entrada_1m: Option<f64>,
+        #[serde(default)]
+        precio_salida_1m: Option<f64>,
     },
 }
 
@@ -212,18 +251,24 @@ fn validar_perfil(id: &str, perfil: &ConfigPerfilEscriba) -> Result<()> {
             modelo,
             url_base,
             api_key_env,
+            precio_entrada_1m,
+            precio_salida_1m,
             ..
         }
         | ConfigPerfilEscriba::Anthropic {
             modelo,
             url_base,
             api_key_env,
+            precio_entrada_1m,
+            precio_salida_1m,
             ..
         }
         | ConfigPerfilEscriba::Gemini {
             modelo,
             url_base,
             api_key_env,
+            precio_entrada_1m,
+            precio_salida_1m,
             ..
         } => {
             if modelo.trim().is_empty() {
@@ -239,6 +284,16 @@ fn validar_perfil(id: &str, perfil: &ConfigPerfilEscriba) -> Result<()> {
                 && var.trim().is_empty()
             {
                 bail!("La variable api_key_env del perfil `{id}` no puede estar vacía.");
+            }
+            for (campo, valor) in [
+                ("precio_entrada_1m", *precio_entrada_1m),
+                ("precio_salida_1m", *precio_salida_1m),
+            ] {
+                if let Some(precio) = valor
+                    && (!precio.is_finite() || precio < 0.0)
+                {
+                    bail!("{campo} del perfil `{id}` debe ser un número finito mayor o igual a 0.");
+                }
             }
         }
     }

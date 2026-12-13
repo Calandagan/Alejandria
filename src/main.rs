@@ -310,7 +310,13 @@ async fn servir_con_selector(
     tracing::info!(%direccion, "Alejandría está escuchando");
     let resultado = axum::serve(
         listener,
-        app::router_con_selector(app.estado, selector, token, direccion.port()),
+        app::router_con_opciones(
+            app.estado,
+            selector,
+            config.idioma,
+            token,
+            direccion.port(),
+        ),
     )
     .with_graceful_shutdown(esperar_senal_parada())
     .await;

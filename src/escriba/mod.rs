@@ -27,6 +27,7 @@ use globset::GlobSet;
 use serde_json::{Value, json};
 
 use crate::biblioteca::Biblioteca;
+use crate::config::Idioma;
 use crate::conversaciones;
 use crate::documento::huella;
 use crate::git;
@@ -58,10 +59,6 @@ const MAX_ESPERAS_FRESCURA: u32 = 5;
 /// trabajo en error.
 const ESPERAS_REINTENTO_MINUTOS: [i64; 5] = [1, 5, 15, 60, 60];
 const ESPERA_DISPONIBILIDAD_MINUTOS: i64 = 60;
-pub(crate) const CIERRE_CORRECCION_CAMBIO: &str =
-    "Corrígela y devuelve solo el JSON solicitado, sin bloque de código.";
-pub(crate) const CIERRE_CORRECCION_FICHA: &str =
-    "Corrígela y devuelve solo la ficha en Markdown, sin bloque de código ni texto adicional.";
 const TOPE_DIARIO_ALCANZADO: &str = "Se alcanzó el tope diario de tokens del escriba.";
 /// Error de un trabajo de reconstrucción que ya no cabe en el presupuesto aprobado. No se
 /// reintenta: el trabajo espera en error a que `reconstruccion::aprobar` lo reabra.
@@ -81,6 +78,8 @@ pub struct Escriba {
     pub exclusiones: Exclusiones,
     /// Carpeta de datos: la reconstrucción guarda ahí su plan, sus hechos y sus manifiestos.
     pub datos: PathBuf,
+    /// Idioma en que el escriba redacta las instrucciones para los cambios, fichas y reconstrucción.
+    pub idioma: Idioma,
 }
 
 /// Lo que `rehacer_reconstruccion` borró de la corrida anterior.
@@ -194,12 +193,12 @@ impl Escriba {
         });
         let instrucciones = format!(
             "{}\n\nMaterial de la acta:\n{}",
-            instrucciones::ACTA,
+            instrucciones::acta(self.idioma),
             serde_json::to_string_pretty(&material)?
         );
         let (redaccion, uso) = completar_validado(
             &instrucciones,
-            CIERRE_CORRECCION_CAMBIO,
+            instrucciones::cierre_correccion_cambio(self.idioma),
             completar,
             |texto| validar_redaccion_cambio(texto, &referencias.validas, &configuracion.componentes),
         )?;
@@ -324,13 +323,15 @@ impl Escriba {
         let material = json!({"documentos": documentos});
         let instrucciones = format!(
             "{}\n\nDocumentación disponible:\n{}",
-            instrucciones::FICHA,
+            instrucciones::ficha(self.idioma),
             serde_json::to_string_pretty(&material)?
         );
-        let (texto, uso) =
-            completar_validado(&instrucciones, CIERRE_CORRECCION_FICHA, completar, |texto| {
-                validar_ficha(texto, &referencias)
-            })?;
+        let (texto, uso) = completar_validado(
+            &instrucciones,
+            instrucciones::cierre_correccion_ficha(self.idioma),
+            completar,
+            |texto| validar_ficha(texto, &referencias),
+        )?;
         self.biblioteca
             .guardar_ficha(proyecto, &texto, &self.proveedor.nombre())?;
         self.indice.indexar(&doc_de_ficha(proyecto, &texto))?;

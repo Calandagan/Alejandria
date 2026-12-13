@@ -10,9 +10,19 @@ use serde::Deserialize;
 
 /// Máximo de caracteres de una ficha.
 pub(crate) const LIMITE_FICHA: usize = 4_000;
-const SECCIONES_FICHA: [&str; 3] = ["Qué es", "Componentes", "Estado y reglas clave"];
-pub(crate) const APERTURA_CITA: &str = "[fuente:";
+const SECCIONES_FICHA: [[&str; 3]; 2] = [
+    ["Qué es", "Componentes", "Estado y reglas clave"],
+    ["What it is", "Components", "Current state and key rules"],
+];
+const APERTURAS_CITA: [&str; 2] = ["[fuente:", "[source:"];
+const MARCAS_DEDUCCION: [&str; 3] = ["(deducción)", "(deduction)", "(inference)"];
 const LARGO_FRAGMENTO: usize = 60;
+
+pub(crate) fn contiene_marca_cita(texto: &str) -> bool {
+    APERTURAS_CITA
+        .iter()
+        .any(|apertura| texto.contains(apertura))
+}
 
 #[derive(Deserialize)]
 pub(super) struct RedaccionCambio {
@@ -97,8 +107,11 @@ pub fn validar_redaccion(
         if escaneo.incompleta {
             return Err(format!("{donde} contiene una cita de fuente incompleta"));
         }
-        if unidad.clase.exige_cita() && escaneo.citas.is_empty() && !texto.contains("(deducción)") {
-            return Err(format!("{donde} no incluye una fuente válida ni (deducción)"));
+        if unidad.clase.exige_cita()
+            && escaneo.citas.is_empty()
+            && !MARCAS_DEDUCCION.iter().any(|marca| texto.contains(marca))
+        {
+            return Err(format!("{donde} no incluye una fuente válida ni (deducción)/(inference)"));
         }
     }
     Ok(())
@@ -122,7 +135,7 @@ pub(super) fn validar_redaccion_cambio(
         "el título debe ocupar una sola línea"
     );
     ensure!(
-        !redaccion.titulo.contains(APERTURA_CITA),
+        !contiene_marca_cita(&redaccion.titulo),
         "el título no puede incluir marcas de cita"
     );
     ensure!(!redaccion.cuerpo.trim().is_empty(), "el cuerpo está vacío");
@@ -148,9 +161,12 @@ pub(crate) fn validar_ficha(respuesta: &str, referencias: &HashSet<String>) -> R
         largo <= LIMITE_FICHA,
         "la ficha supera el máximo de {LIMITE_FICHA} caracteres (tiene {largo})"
     );
-    for seccion in SECCIONES_FICHA {
-        ensure!(texto.contains(seccion), "la ficha no contiene la sección «{seccion}»");
-    }
+    ensure!(
+        SECCIONES_FICHA
+            .iter()
+            .any(|grupo| grupo.iter().all(|seccion| texto.contains(seccion))),
+        "la ficha no contiene las secciones esperadas (Qué es / Componentes / Estado y reglas clave, o en inglés)"
+    );
     validar_redaccion(&texto, referencias).map_err(anyhow::Error::msg)?;
     Ok(texto)
 }
@@ -218,8 +234,12 @@ fn escanear(texto: &str) -> Escaneo<'_> {
     let mut citas = Vec::new();
     let mut incompleta = false;
     let mut resto = texto;
-    while let Some(inicio) = resto.find(APERTURA_CITA) {
-        let despues = &resto[inicio + APERTURA_CITA.len()..];
+    while let Some((inicio, largo_apertura)) = APERTURAS_CITA
+        .iter()
+        .filter_map(|apertura| resto.find(apertura).map(|pos| (pos, apertura.len())))
+        .min_by_key(|&(pos, _)| pos)
+    {
+        let despues = &resto[inicio + largo_apertura..];
         let Some(fin) = despues.find(']') else {
             incompleta = true;
             break;

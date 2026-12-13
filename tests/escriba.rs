@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use alejandria::biblioteca::Biblioteca;
-use alejandria::config::Config;
+use alejandria::config::{Config, Idioma};
 use alejandria::conversaciones::{
     Conversacion, Edicion, ExtractoPrueba, Mensaje, Rol, guardar_copia, leer_copia,
 };
@@ -296,6 +296,7 @@ fn entorno_con(
         avance: Mutex::new(()),
         exclusiones: Exclusiones::desde(&[], temporal.path()).unwrap(),
         datos: temporal.path().to_path_buf(),
+        idioma: Idioma::Es,
     };
 
     Entorno {
@@ -3602,4 +3603,167 @@ fn selector_cambia_en_caliente_y_persiste_perfil_activo() {
     let respaldo =
         SelectorProveedor::desde_config(&config, temporal.path(), temporal.path()).unwrap();
     assert_eq!(respaldo.perfil_activo().as_deref(), Some("alpha"));
+}
+
+#[test]
+fn idioma_en_envia_instrucciones_en_ingles_y_notario_valida_fuentes_y_secciones() {
+    let mut opciones = Opciones::nuevas();
+    opciones.con_ficha = true;
+    let mut entorno = entorno_con(opciones, |acta, doc_ficha| {
+        let ref_ficha = doc_ficha.expect("debe haber documento de ficha");
+        vec![
+            Ok(json!({
+                "titulo": "Module updated",
+                "cuerpo": format!(
+                    "Updated module behavior [source: acta:{}].\n\nFollow-up note (inference).",
+                    acta.id
+                ),
+                "componentes": ["motor"]
+            })
+            .to_string()),
+            Ok(format!(
+                "## What it is\n\nProject summary [source: {ref_ficha}].\n\n\
+                 ## Components\n\nCore module (inference).\n\n\
+                 ## Current state and key rules\n\nActive development [source: {ref_ficha}]."
+            )),
+        ]
+    });
+    entorno.escriba.idioma = Idioma::En;
+
+    entorno.escriba.procesar_acta(PROYECTO, &entorno.acta.id).unwrap();
+    entorno.escriba.generar_ficha(PROYECTO).unwrap();
+
+    let prompts = entorno.proveedor.recibido();
+    assert_eq!(prompts.len(), 2);
+    assert!(prompts[0].contains("Write the change entry text in English"), "{}", prompts[0]);
+    assert!(prompts[1].contains("Write a concise project card in English Markdown"), "{}", prompts[1]);
+
+    let (cambio, cuerpo_cambio) = entorno
+        .biblioteca
+        .leer_cambio(PROYECTO, &alejandria::modelo::id_cambio_de_acta(&entorno.acta.id))
+        .unwrap();
+    assert_eq!(cambio.titulo, "Module updated");
+    assert!(cuerpo_cambio.contains("[source: acta:"));
+
+    let ficha = entorno.biblioteca.leer_ficha(PROYECTO).unwrap().unwrap();
+    assert!(ficha.contains("## Current state and key rules"));
+
+    let mut refs = HashSet::new();
+    refs.insert("C-1".to_owned());
+    let pagina = "## What it is\n\nEngine core [source: C-1].\n\n\
+                  ## Current state\n\nStable (inference).\n\n\
+                  ## History\n\nAdded tests [source: C-1].";
+    assert!(alejandria::reconstruccion::validar_pagina_componente(pagina, &refs).is_ok());
+}
+
+#[test]
+fn precios_http_calculan_costo_y_config_rechaza_negativos_y_selector_prueba_perfil() {
+    use axum::Router;
+    use axum::http::StatusCode;
+    use axum::routing::post;
+
+    let temporal = TempDir::new().unwrap();
+    let base = r#"
+        [servidor]
+        direccion = "127.0.0.1:8090"
+        [rutas]
+        datos = "datos"
+        [vigilante]
+        intervalo_conversaciones_seg = 60
+        intervalo_documentos_min = 360
+        dias_codex = 3
+        [fuentes]
+        claude_code = "fuentes/claude"
+        codex = "fuentes/codex"
+        [exclusiones]
+        patrones = []
+        patrones_pruebas = []
+    "#;
+    let ruta_mala = temporal.path().join("precio_negativo.toml");
+    fs::write(
+        &ruta_mala,
+        format!(
+            "{base}\n[escriba.perfiles.uno]\ntipo = \"openai\"\nmodelo = \"gpt-4o-mini\"\nprecio_entrada_1m = -0.5\n"
+        ),
+    )
+    .unwrap();
+    assert!(Config::cargar(&ruta_mala).is_err());
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let dir = listener.local_addr().unwrap();
+            tx.send(dir).unwrap();
+            let app = Router::new()
+                .route(
+                    "/ok/v1/chat/completions",
+                    post(|| async {
+                        axum::Json(json!({
+                            "choices": [{"message": {"content": "OK listo"}}],
+                            "usage": {"prompt_tokens": 1_000_000, "completion_tokens": 500_000}
+                        }))
+                    }),
+                )
+                .route(
+                    "/fail/v1/chat/completions",
+                    post(|| async {
+                        (
+                            StatusCode::BAD_REQUEST,
+                            r#"{"error":{"message":"fallo con sk-CANARIOabcdefghijklmnopqrstuvwxyz0123456789"}}"#,
+                        )
+                    }),
+                );
+            let _ = axum::serve(listener, app).await;
+        });
+    });
+    let dir = rx.recv().unwrap();
+
+    let proveedor = ProveedorHttp::desde_openai(
+        "gpt-4o-mini".into(),
+        Some(format!("http://{dir}/ok/v1")),
+        None,
+        10,
+        None,
+    )
+    .con_precios(Some(0.20), Some(0.80));
+    let resp = proveedor.completar("hola").unwrap();
+    let costo = resp.uso.costo_usd.expect("debe calcular costo");
+    assert!((costo - 0.60).abs() < 1e-9, "costo={costo}");
+
+    let ruta_sel = temporal.path().join("sel.toml");
+    fs::write(
+        &ruta_sel,
+        format!(
+            "{base}\n\
+            [escriba]\n\
+            perfil_activo = \"ok\"\n\
+            [escriba.perfiles.ok]\n\
+            tipo = \"openai\"\n\
+            modelo = \"gpt-4o-mini\"\n\
+            url_base = \"http://{dir}/ok/v1\"\n\
+            [escriba.perfiles.fail]\n\
+            tipo = \"openai\"\n\
+            modelo = \"gpt-4o-mini\"\n\
+            url_base = \"http://{dir}/fail/v1\"\n"
+        ),
+    )
+    .unwrap();
+    let cfg = Config::cargar(&ruta_sel).unwrap();
+    let selector = SelectorProveedor::desde_config(&cfg, temporal.path(), temporal.path()).unwrap();
+
+    let prueba_ok = selector.probar_perfil("ok").unwrap();
+    assert!(prueba_ok.ok);
+    assert_eq!(prueba_ok.tokens_entrada, 1_000_000);
+    assert_eq!(prueba_ok.tokens_salida, 500_000);
+    assert_eq!(prueba_ok.detalle, "OK listo");
+
+    let prueba_fail = selector.probar_perfil("fail").unwrap();
+    assert!(!prueba_fail.ok);
+    assert!(!prueba_fail.detalle.contains("sk-CANARIO"), "{}", prueba_fail.detalle);
+    assert!(prueba_fail.detalle.contains("[secreto eliminado"), "{}", prueba_fail.detalle);
 }

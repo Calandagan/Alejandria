@@ -17,6 +17,11 @@
           <a href="/buscar">Buscar</a>
           <a href="/escriba">Escriba</a>
         </nav>
+        <form method="post" action="/idioma" class="selector-idioma" aria-label="Idioma">
+          <input type="hidden" name="volver" value="/">
+          <button type="submit" name="idioma" value="en" class="tema-opcion idioma-en" aria-pressed="false">EN</button>
+          <button type="submit" name="idioma" value="es" class="tema-opcion idioma-es" aria-pressed="true">ES</button>
+        </form>
         <form method="post" action="/tema" class="selector-tema" aria-label="Tema de color">
           <input type="hidden" name="volver" value="/">
           <button type="submit" name="tema" value="claro" class="tema-opcion tema-claro" aria-pressed="false">Claro</button>

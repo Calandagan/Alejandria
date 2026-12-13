@@ -12,11 +12,10 @@ use super::{
     Contexto, FuenteNoDisponible, Hecho, TipoHecho, cargar_plan, guardar_hechos, materializar,
     ruta_hechos,
 };
-use crate::escriba::notario::{APERTURA_CITA, citas_en, quitar_envoltorio_codigo};
+use crate::config::Idioma;
+use crate::escriba::notario::{citas_en, contiene_marca_cita, quitar_envoltorio_codigo};
 use crate::escriba::proveedor::Respuesta;
-use crate::escriba::{
-    CIERRE_CORRECCION_CAMBIO, Escriba, completar_validado, instrucciones, uso_vacio, validar_redaccion,
-};
+use crate::escriba::{Escriba, completar_validado, instrucciones, uso_vacio, validar_redaccion};
 use crate::indice::Uso;
 use crate::modelo::{EstadoDecision, EstadoIdea};
 use crate::proyectos::ProyectoConfig;
@@ -100,11 +99,14 @@ impl Escriba {
             }
         }
         ensure!(disponibles > 0, "ninguna fuente del lote {lote} está disponible");
-        let instrucciones = prompt_lectura(&proyecto.componentes, &material.join("\n"));
-        let (hechos, uso) =
-            completar_validado(&instrucciones, CIERRE_CORRECCION_CAMBIO, completar, |texto| {
-                validar_hechos(texto, &referencias, &proyecto.componentes, lote)
-            })?;
+        let instrucciones =
+            prompt_lectura(self.idioma, &proyecto.componentes, &material.join("\n"));
+        let (hechos, uso) = completar_validado(
+            &instrucciones,
+            instrucciones::cierre_correccion_cambio(self.idioma),
+            completar,
+            |texto| validar_hechos(texto, &referencias, &proyecto.componentes, lote),
+        )?;
         guardar_hechos(&self.datos, &proyecto.slug, lote, &hechos)?;
         Ok(uso)
     }
@@ -112,10 +114,10 @@ impl Escriba {
 
 /// El prompt de la lectura de un lote: la instrucción, la lista de componentes del proyecto y el
 /// material.
-fn prompt_lectura(componentes: &[String], material: &str) -> String {
+fn prompt_lectura(idioma: Idioma, componentes: &[String], material: &str) -> String {
     format!(
         "{}\n\nComponentes del proyecto:\n{}\n\nMaterial del lote:\n{material}",
-        instrucciones::LECTURA,
+        instrucciones::lectura(idioma),
         Value::from(componentes.to_vec()),
     )
 }
@@ -123,7 +125,7 @@ fn prompt_lectura(componentes: &[String], material: &str) -> String {
 /// Caracteres fijos de cada prompt de lectura del proyecto: todo lo que no es el material del
 /// lote (la instrucción `LECTURA` y la lista de componentes). La estimación los suma a cada lote.
 pub fn sobrecosto_lectura(proyecto: &ProyectoConfig) -> usize {
-    prompt_lectura(&proyecto.componentes, "").chars().count()
+    prompt_lectura(Idioma::Es, &proyecto.componentes, "").chars().count()
 }
 
 /// Valida la respuesta de la lectura del lote `lote` y devuelve sus hechos. Cada hecho necesita
@@ -197,7 +199,7 @@ pub(super) fn validar_titulo(titulo: &str, cual: &str) -> Result<()> {
         "el título del {cual} debe ocupar una sola línea"
     );
     ensure!(
-        !titulo.contains(APERTURA_CITA),
+        !contiene_marca_cita(titulo),
         "el título del {cual} no puede incluir marcas de cita"
     );
     ensure!(

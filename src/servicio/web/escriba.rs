@@ -8,16 +8,28 @@ use axum::response::Response;
 use chrono::Local;
 use serde::Deserialize;
 
+use crate::config::Idioma;
 use crate::escriba::selector::ResumenSelector;
+use crate::indice::TipoTrabajo;
 use crate::servicio::herramientas::Estado;
 
-use super::EstadoWeb;
 use super::comun::{en_bloqueante, error_interno, origen_local, pagina_error, renderizar, volver_a};
+use super::{EstadoWeb, idioma_peticion};
+
+const MAX_TRABAJOS_ERROR_VISIBLES: usize = 50;
 
 #[derive(Deserialize, Default)]
 pub(super) struct FormularioPerfil {
     #[serde(default)]
     perfil: String,
+}
+
+#[derive(Deserialize, Default)]
+pub(super) struct FormularioReintento {
+    #[serde(default)]
+    objetivo: String,
+    #[serde(default)]
+    proyecto: String,
 }
 
 struct PerfilVista {
@@ -31,10 +43,19 @@ struct PerfilVista {
     activo: bool,
 }
 
+struct TrabajoErrorVista {
+    proyecto: String,
+    tipo: &'static str,
+    objetivo: String,
+    intentos: u32,
+    error: String,
+}
+
 #[derive(Template)]
 #[template(path = "escriba.html")]
 struct EscribaTemplate {
     titulo: &'static str,
+    en: bool,
     configurado: bool,
     perfil_activo_nombre: String,
     perfil_activo_id: String,
@@ -48,10 +69,37 @@ struct EscribaTemplate {
     pendientes: usize,
     con_error: usize,
     esperando_proveedor: usize,
+    hay_prueba: bool,
+    prueba_ok: bool,
+    prueba_perfil: String,
+    prueba_duracion_ms: u64,
+    prueba_tokens_entrada: u64,
+    prueba_tokens_salida: u64,
+    prueba_detalle: String,
     perfiles: Vec<PerfilVista>,
+    trabajos_error: Vec<TrabajoErrorVista>,
 }
 
-pub(super) async fn escriba(State(web): State<EstadoWeb>) -> Response {
+fn nombre_tipo_trabajo(tipo: TipoTrabajo, en: bool) -> &'static str {
+    match (tipo, en) {
+        (TipoTrabajo::ProcesarActa, true) => "session record",
+        (TipoTrabajo::ProcesarActa, false) => "acta",
+        (TipoTrabajo::Ficha, true) => "card",
+        (TipoTrabajo::Ficha, false) => "ficha",
+        (TipoTrabajo::ReconstruirLectura, true) => "rebuild read",
+        (TipoTrabajo::ReconstruirLectura, false) => "lectura reconstrucción",
+        (TipoTrabajo::ReconstruirArmado, true) => "rebuild assemble",
+        (TipoTrabajo::ReconstruirArmado, false) => "armado reconstrucción",
+        (TipoTrabajo::ActualizarComponente, true) => "component update",
+        (TipoTrabajo::ActualizarComponente, false) => "actualizar componente",
+    }
+}
+
+pub(super) async fn escriba(
+    State(web): State<EstadoWeb>,
+    encabezados: HeaderMap,
+) -> Response {
+    let en = idioma_peticion(&encabezados, web.idioma_defecto) == Idioma::En;
     let estado: Arc<Estado> = Arc::clone(&web.estado);
     let selector = web.selector_escriba.clone();
     let resumen = selector
@@ -63,15 +111,16 @@ pub(super) async fn escriba(State(web): State<EstadoWeb>) -> Response {
             perfiles: Vec::new(),
             tope_tokens_diario: 0,
             trabajos_simultaneos: 0,
+            ultima_prueba: None,
         });
 
     let hoy = Local::now().date_naive();
     let datos = match en_bloqueante(move || {
         let uso = estado.indice.uso_del_dia(hoy)?;
         let pendientes = estado.indice.trabajos_pendientes()?;
-        let con_error = estado.indice.trabajos_con_error(None)?.len();
+        let errores = estado.indice.trabajos_con_error(None)?;
         let esperando_proveedor = estado.indice.cantidad_trabajos_esperando_proveedor()?;
-        Ok((uso, pendientes, con_error, esperando_proveedor))
+        Ok((uso, pendientes, errores, esperando_proveedor))
     })
     .await
     {
@@ -79,18 +128,59 @@ pub(super) async fn escriba(State(web): State<EstadoWeb>) -> Response {
         Err(error) => return error_interno("escriba", error),
     };
 
-    let (uso, pendientes, con_error, esperando_proveedor) = datos;
+    let (uso, pendientes, errores, esperando_proveedor) = datos;
+    let con_error = errores.len();
+    let trabajos_error = errores
+        .into_iter()
+        .take(MAX_TRABAJOS_ERROR_VISIBLES)
+        .map(|(trabajo, error)| TrabajoErrorVista {
+            proyecto: trabajo.proyecto,
+            tipo: nombre_tipo_trabajo(trabajo.tipo, en),
+            objetivo: trabajo.objetivo,
+            intentos: trabajo.intentos,
+            error,
+        })
+        .collect();
+
     let activo = resumen.perfiles.iter().find(|p| p.activo);
     let perfil_activo_nombre = activo
         .map(|p| p.etiqueta.clone())
-        .unwrap_or_else(|| "Sin configurar".to_owned());
+        .unwrap_or_else(|| {
+            if en {
+                "Not configured".to_owned()
+            } else {
+                "Sin configurar".to_owned()
+            }
+        });
     let perfil_activo_id = activo.map(|p| p.id.clone()).unwrap_or_default();
     let perfil_activo_tipo = activo
         .map(|p| p.tipo.to_owned())
         .unwrap_or_else(|| "—".to_owned());
     let costo_texto = match uso.costo_usd {
         Some(costo) => format!("{costo:.4} USD"),
+        None if en => "No cost data".to_owned(),
         None => "Sin datos".to_owned(),
+    };
+
+    let (
+        hay_prueba,
+        prueba_ok,
+        prueba_perfil,
+        prueba_duracion_ms,
+        prueba_tokens_entrada,
+        prueba_tokens_salida,
+        prueba_detalle,
+    ) = match resumen.ultima_prueba {
+        Some(prueba) => (
+            true,
+            prueba.ok,
+            prueba.perfil_id,
+            prueba.duracion_ms,
+            prueba.tokens_entrada,
+            prueba.tokens_salida,
+            prueba.detalle,
+        ),
+        None => (false, false, String::new(), 0, 0, 0, String::new()),
     };
 
     let perfiles = resumen
@@ -109,7 +199,8 @@ pub(super) async fn escriba(State(web): State<EstadoWeb>) -> Response {
         .collect();
 
     renderizar(EscribaTemplate {
-        titulo: "Escriba",
+        titulo: if en { "Scribe" } else { "Escriba" },
+        en,
         configurado: resumen.configurado,
         perfil_activo_nombre,
         perfil_activo_id,
@@ -123,7 +214,15 @@ pub(super) async fn escriba(State(web): State<EstadoWeb>) -> Response {
         pendientes,
         con_error,
         esperando_proveedor,
+        hay_prueba,
+        prueba_ok,
+        prueba_perfil,
+        prueba_duracion_ms,
+        prueba_tokens_entrada,
+        prueba_tokens_salida,
+        prueba_detalle,
         perfiles,
+        trabajos_error,
     })
 }
 
@@ -159,6 +258,80 @@ pub(super) async fn cambiar_perfil(
             StatusCode::BAD_REQUEST,
             "El perfil solicitado no existe o el escriba no está configurado.",
         );
+    }
+    volver_a("/escriba")
+}
+
+pub(super) async fn probar_perfil(
+    State(web): State<EstadoWeb>,
+    encabezados: HeaderMap,
+    formulario: Result<Form<FormularioPerfil>, FormRejection>,
+) -> Response {
+    if !origen_local(&encabezados) {
+        return pagina_error(
+            StatusCode::FORBIDDEN,
+            "La petición no viene de una página de esta biblioteca.",
+        );
+    }
+    let Form(datos) = match formulario {
+        Ok(datos) => datos,
+        Err(_) => {
+            return pagina_error(
+                StatusCode::BAD_REQUEST,
+                "No se pudo leer el perfil a probar.",
+            );
+        }
+    };
+    let Some(selector) = web.selector_escriba else {
+        return pagina_error(
+            StatusCode::BAD_REQUEST,
+            "El escriba no está configurado en esta vista.",
+        );
+    };
+    let id = datos.perfil.trim().to_owned();
+    if id.is_empty() {
+        return pagina_error(StatusCode::BAD_REQUEST, "Falta el perfil a probar.");
+    }
+    match en_bloqueante(move || selector.probar_perfil(&id)).await {
+        Ok(_) => volver_a("/escriba"),
+        Err(_) => pagina_error(
+            StatusCode::BAD_REQUEST,
+            "El perfil solicitado no existe.",
+        ),
+    }
+}
+
+pub(super) async fn reintentar_trabajos(
+    State(web): State<EstadoWeb>,
+    encabezados: HeaderMap,
+    formulario: Result<Form<FormularioReintento>, FormRejection>,
+) -> Response {
+    if !origen_local(&encabezados) {
+        return pagina_error(
+            StatusCode::FORBIDDEN,
+            "La petición no viene de una página de esta biblioteca.",
+        );
+    }
+    let Form(datos) = match formulario {
+        Ok(datos) => datos,
+        Err(_) => {
+            return pagina_error(
+                StatusCode::BAD_REQUEST,
+                "No se pudo leer la solicitud de reintento.",
+            );
+        }
+    };
+    let estado = Arc::clone(&web.estado);
+    let objetivo = datos.objetivo.trim().to_owned();
+    let proyecto = datos.proyecto.trim().to_owned();
+    if let Err(error) = en_bloqueante(move || {
+        let obj = (!objetivo.is_empty() && objetivo != "todos").then_some(objetivo.as_str());
+        let proy = (!proyecto.is_empty()).then_some(proyecto.as_str());
+        estado.indice.reintentar_trabajos_de(obj, proy).map(|_| ())
+    })
+    .await
+    {
+        return error_interno("reintentar trabajos", error);
     }
     volver_a("/escriba")
 }

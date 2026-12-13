@@ -432,7 +432,10 @@ fn estado_y_reglas_primero(ficha: &str) -> String {
     for linea in &lineas {
         let texto = linea.trim();
         if inicio.is_none()
-            && texto.trim_start_matches('#').trim() == "Estado y reglas clave"
+            && matches!(
+                texto.trim_start_matches('#').trim(),
+                "Estado y reglas clave" | "Current state and key rules"
+            )
         {
             inicio = Some(desplazamiento);
         } else if inicio.is_some() && texto.starts_with('#') {

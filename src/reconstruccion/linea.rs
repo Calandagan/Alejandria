@@ -22,8 +22,7 @@ use crate::escriba::campos::ruta_relativa;
 use crate::escriba::notario::{citas_en, citas_en_orden, quitar_envoltorio_codigo};
 use crate::escriba::proveedor::Respuesta;
 use crate::escriba::{
-    CIERRE_CORRECCION_CAMBIO, Escriba, clasificar_prueba, completar_validado, instrucciones,
-    uso_vacio, validar_redaccion,
+    Escriba, clasificar_prueba, completar_validado, instrucciones, uso_vacio, validar_redaccion,
 };
 use crate::git::{self, CommitLog};
 use crate::indice::Uso;
@@ -93,16 +92,18 @@ impl Escriba {
         let refs = fuentes_de(&suyos);
         let prompt = format!(
             "{}\n\nProyecto: {}\nMes: {}\n\nComponentes del proyecto:\n{}\n\nHechos del mes:\n{}",
-            instrucciones::LINEA,
+            instrucciones::linea(self.idioma),
             proyecto.nombre,
             mes.format("%Y-%m"),
             serde_json::to_string(&proyecto.componentes)?,
             hechos_en_texto(&suyos),
         );
-        let (validados, uso) =
-            completar_validado(&prompt, CIERRE_CORRECCION_CAMBIO, completar, |texto| {
-                validar_cambios(texto, &refs, &proyecto.componentes, mes)
-            })?;
+        let (validados, uso) = completar_validado(
+            &prompt,
+            instrucciones::cierre_correccion_cambio(self.idioma),
+            completar,
+            |texto| validar_cambios(texto, &refs, &proyecto.componentes, mes),
+        )?;
         let mut material = Material::nuevo(self.biblioteca.raiz(), proyecto);
         let cambios: Vec<(Cambio, String)> = validados
             .into_iter()

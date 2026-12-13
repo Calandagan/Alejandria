@@ -805,6 +805,7 @@ fn taller_con_proyecto(
         avance: Mutex::new(()),
         exclusiones: Exclusiones::desde(&[], temporal.path()).unwrap(),
         datos: datos.clone(),
+        idioma: alejandria::config::Idioma::Es,
     };
     Taller {
         _temporal: temporal,

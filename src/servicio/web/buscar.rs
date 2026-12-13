@@ -2,10 +2,11 @@ use std::sync::Arc;
 
 use askama::Template;
 use axum::extract::{Query, State, rejection::QueryRejection};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use serde::Deserialize;
 
+use crate::config::Idioma;
 use crate::indice::{Consulta, Resultado, TipoDoc};
 use crate::proyectos::cargar_proyectos;
 use crate::servicio::herramientas::Estado;
@@ -15,6 +16,7 @@ use super::comun::{
     segmento_url, segmento_valido,
 };
 use super::entrada::id_documento_para_ruta;
+use super::{EstadoWeb, idioma_peticion};
 
 #[derive(Deserialize, Default)]
 pub(super) struct BuscarQuery {
@@ -43,6 +45,7 @@ struct ProyectoOpcion {
 #[template(path = "buscar.html")]
 struct BuscarTemplate {
     titulo: &'static str,
+    en: bool,
     consulta: String,
     proyectos: Vec<ProyectoOpcion>,
     hay_consulta: bool,
@@ -51,9 +54,12 @@ struct BuscarTemplate {
 }
 
 pub(super) async fn buscar(
-    State(estado): State<Arc<Estado>>,
+    State(web): State<EstadoWeb>,
+    encabezados: HeaderMap,
     query: std::result::Result<Query<BuscarQuery>, QueryRejection>,
 ) -> Response {
+    let en = idioma_peticion(&encabezados, web.idioma_defecto) == Idioma::En;
+    let estado: Arc<Estado> = Arc::clone(&web.estado);
     let Query(query) = match query {
         Ok(query) => query,
         Err(_) => return pagina_error(StatusCode::BAD_REQUEST, "No se pudo leer la búsqueda."),
@@ -112,7 +118,8 @@ pub(super) async fn buscar(
         .collect();
     let sin_resultados = resultados.is_empty();
     renderizar(BuscarTemplate {
-        titulo: "Buscar",
+        titulo: if en { "Search" } else { "Buscar" },
+        en,
         consulta,
         proyectos,
         hay_consulta,

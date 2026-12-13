@@ -3,7 +3,7 @@ use std::fs;
 use std::sync::Arc;
 
 use alejandria::biblioteca::Biblioteca;
-use alejandria::config::Config;
+use alejandria::config::{Config, Idioma};
 use alejandria::conversaciones::{Conversacion, Mensaje, Rol, guardar_copia};
 use alejandria::escriba::selector::SelectorProveedor;
 use alejandria::indice::{DocIndexado, Indice, TipoDoc, TipoTrabajo};
@@ -15,7 +15,7 @@ use alejandria::secretos::{Exclusiones, Filtro};
 use alejandria::servicio::herramientas::{doc_de_componente, doc_de_decision, doc_de_idea};
 use alejandria::servicio::{
     herramientas::Estado,
-    web::{ruta_web, ruta_web_con_selector},
+    web::{ruta_web, ruta_web_con_opciones, ruta_web_con_selector},
 };
 use chrono::{DateTime, TimeZone, Utc};
 use tempfile::TempDir;
@@ -1632,4 +1632,257 @@ async fn escriba_web_muestra_perfiles_cambia_en_caliente_y_no_filtra_secretos() 
     )
     .unwrap();
     assert!(html_despues.contains("ollama_demo · openai"), "{html_despues}");
+}
+
+#[tokio::test]
+async fn idioma_web_cambia_en_caliente_y_traduce_rutas() {
+    let banco = Banco::nuevo();
+    let host_local = format!("127.0.0.1:{}", banco.puerto);
+    let origen_local = format!("http://127.0.0.1:{}", banco.puerto);
+
+    let sin_origen = banco
+        .post("/idioma", &[("host", &host_local)], "idioma=en&volver=/buscar")
+        .await;
+    assert_eq!(sin_origen.estado, 403);
+
+    let invalido = banco.post_local("/idioma", "idioma=fr&volver=/buscar").await;
+    assert_eq!(invalido.estado, 400);
+
+    let req = axum::http::Request::builder()
+        .method("POST")
+        .uri("/idioma")
+        .header("host", &host_local)
+        .header("origin", &origen_local)
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(axum::body::Body::from("idioma=en&volver=%2Fbuscar%3Fq%3Datlas"))
+        .unwrap();
+    let resp = ruta_web(banco.estado.clone()).oneshot(req).await.unwrap();
+    assert_eq!(resp.status().as_u16(), 303);
+    assert_eq!(
+        resp.headers().get("location").and_then(|v| v.to_str().ok()),
+        Some("/buscar?q=atlas")
+    );
+    let set_cookie = resp
+        .headers()
+        .get("set-cookie")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(set_cookie.contains("alejandria_idioma=en"), "{set_cookie}");
+    assert!(set_cookie.contains("HttpOnly"), "{set_cookie}");
+
+    for (uri, esperado) in [
+        ("/", "Project shelf"),
+        ("/buscar", "Search library"),
+        ("/escriba", "Scribe and models"),
+    ] {
+        let req = axum::http::Request::builder()
+            .uri(uri)
+            .header("cookie", "alejandria_idioma=en")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let resp = ruta_web(banco.estado.clone()).oneshot(req).await.unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        let html = String::from_utf8(
+            axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(html.contains("<html lang=\"en\""), "{uri}: {html}");
+        assert!(html.contains("Skip to content"), "{uri}: {html}");
+        assert!(html.contains(esperado), "{uri}: {html}");
+    }
+
+    // Sin cookie, ruta_web_con_opciones con Idioma::En arranca en inglés por defecto.
+    let resp_defecto = ruta_web_con_opciones(banco.estado.clone(), None, Idioma::En)
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let html_defecto = String::from_utf8(
+        axum::body::to_bytes(resp_defecto.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(html_defecto.contains("Project shelf"), "{html_defecto}");
+}
+
+#[tokio::test]
+async fn escriba_web_prueba_modelo_y_reintenta_trabajos_fallidos() {
+    use axum::Router;
+    use axum::routing::post as post_route;
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let dir = listener.local_addr().unwrap();
+            tx.send(dir).unwrap();
+            let app = Router::new().route(
+                "/v1/chat/completions",
+                post_route(|| async {
+                    axum::Json(serde_json::json!({
+                        "choices": [{"message": {"content": "OK verificado"}}],
+                        "usage": {"prompt_tokens": 5, "completion_tokens": 2}
+                    }))
+                }),
+            );
+            let _ = axum::serve(listener, app).await;
+        });
+    });
+    let dir_mock = rx.recv().unwrap();
+
+    let banco = Banco::nuevo();
+    let ruta_config = banco._temporal.path().join("alejandria.toml");
+    fs::write(
+        &ruta_config,
+        format!(
+            r#"
+            [servidor]
+            direccion = "127.0.0.1:8090"
+            [rutas]
+            datos = "datos"
+            [vigilante]
+            intervalo_conversaciones_seg = 60
+            intervalo_documentos_min = 360
+            dias_codex = 3
+            [fuentes]
+            claude_code = "fuentes/claude"
+            codex = "fuentes/codex"
+            [exclusiones]
+            patrones = []
+            patrones_pruebas = []
+            [escriba]
+            [escriba.perfiles.mock]
+            tipo = "openai"
+            etiqueta = "Mock Local"
+            modelo = "gpt-test"
+            url_base = "http://{dir_mock}/v1"
+            "#
+        ),
+    )
+    .unwrap();
+    let config = Config::cargar(&ruta_config).unwrap();
+    let selector = Arc::new(
+        SelectorProveedor::desde_config(&config, banco._temporal.path(), banco._temporal.path())
+            .unwrap(),
+    );
+
+    // Dejar un trabajo en error en la cola para comprobar el panel y su reintento web.
+    banco
+        .estado
+        .indice
+        .asegurar_trabajo_acta(PROYECTO, "A-20261213-120000-a001")
+        .unwrap();
+    let trabajo = banco
+        .estado
+        .indice
+        .tomar_trabajo(Utc::now() + chrono::Duration::seconds(1))
+        .unwrap()
+        .unwrap();
+    banco
+        .estado
+        .indice
+        .fallar_trabajo(trabajo.id, "fallo simulado en escriba", None)
+        .unwrap();
+
+    let router = ruta_web_con_selector(banco.estado.clone(), Some(selector));
+    let host_local = format!("127.0.0.1:{}", banco.puerto);
+    let origen_local = format!("http://127.0.0.1:{}", banco.puerto);
+
+    let probar_sin_origen = banco
+        .enviar(
+            router.clone(),
+            "/escriba/probar",
+            &[("host", &host_local)],
+            "perfil=mock",
+        )
+        .await;
+    assert_eq!(probar_sin_origen.estado, 403);
+
+    let probar_ok = banco
+        .enviar(
+            router.clone(),
+            "/escriba/probar",
+            &[("host", &host_local), ("origin", &origen_local)],
+            "perfil=mock",
+        )
+        .await;
+    assert_eq!(probar_ok.estado, 303);
+    assert_eq!(probar_ok.ubicacion.as_deref(), Some("/escriba"));
+
+    let reintentar_sin_origen = banco
+        .enviar(
+            router.clone(),
+            "/escriba/reintentar",
+            &[("host", &host_local)],
+            "objetivo=todos",
+        )
+        .await;
+    assert_eq!(reintentar_sin_origen.estado, 403);
+
+    let resp_antes = router
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/escriba")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let html_antes = String::from_utf8(
+        axum::body::to_bytes(resp_antes.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(html_antes.contains("OK verificado"), "{html_antes}");
+    assert!(html_antes.contains("A-20261213-120000-a001"), "{html_antes}");
+    assert!(html_antes.contains("fallo simulado en escriba"), "{html_antes}");
+
+    let reintentar_ok = banco
+        .enviar(
+            router.clone(),
+            "/escriba/reintentar",
+            &[("host", &host_local), ("origin", &origen_local)],
+            "objetivo=todos",
+        )
+        .await;
+    assert_eq!(reintentar_ok.estado, 303);
+    assert_eq!(reintentar_ok.ubicacion.as_deref(), Some("/escriba"));
+    assert!(banco.estado.indice.trabajos_con_error(None).unwrap().is_empty());
+
+    let resp_despues = router
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/escriba")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let html_despues = String::from_utf8(
+        axum::body::to_bytes(resp_despues.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(
+        html_despues.contains("No hay trabajos con error en la cola."),
+        "{html_despues}"
+    );
 }

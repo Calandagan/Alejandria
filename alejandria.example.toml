@@ -1,7 +1,9 @@
 # Alejandría configuration example.
 # Copy this file to `alejandria.toml` (it is git-ignored) and adapt the paths to your machine.
-# Keys are in Spanish, like the rest of the code. Relative paths are resolved against the folder
-# that holds this file; `~/` means your home folder.
+# Config keys stay consistent; relative paths resolve against this file's folder and `~/` means home.
+
+# Default language for generated scribe docs (`en` or `es`) and initial web UI (`en` is universal).
+idioma = "en"
 
 [servidor]
 # The server only listens on loopback. Agents connect to http://127.0.0.1:8090/mcp.
@@ -103,6 +105,8 @@ trabajos_simultaneos = 1
 # etiqueta = "OpenAI · GPT-4o mini"
 # modelo = "gpt-4o-mini"
 # api_key_env = "OPENAI_API_KEY"
+# precio_entrada_1m = 0.15
+# precio_salida_1m = 0.60
 #
 # [escriba.perfiles.ollama_local]
 # tipo = "openai"
@@ -116,9 +120,13 @@ trabajos_simultaneos = 1
 # modelo = "claude-haiku-4-5"
 # api_key_env = "ANTHROPIC_API_KEY"
 # max_tokens = 8192
+# precio_entrada_1m = 0.80
+# precio_salida_1m = 4.00
 #
 # [escriba.perfiles.gemini_flash]
 # tipo = "gemini"
 # etiqueta = "Gemini API · Flash"
 # modelo = "gemini-2.5-flash"
 # api_key_env = "GEMINI_API_KEY"
+# precio_entrada_1m = 0.30
+# precio_salida_1m = 2.50

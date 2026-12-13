@@ -16,7 +16,7 @@ use super::{
 };
 use crate::escriba::notario::{citas_en, quitar_envoltorio_codigo, validar_redaccion};
 use crate::escriba::proveedor::Respuesta;
-use crate::escriba::{CIERRE_CORRECCION_CAMBIO, Escriba, completar_validado, instrucciones, uso_vacio};
+use crate::escriba::{Escriba, completar_validado, instrucciones, uso_vacio};
 use crate::indice::Uso;
 use crate::modelo::{Decision, EstadoDecision, EstadoIdea, Idea, Origen};
 use crate::proyectos::ProyectoConfig;
@@ -92,11 +92,18 @@ impl Escriba {
         if esta_armado(&self.datos, &proyecto.slug, objetivo)? {
             return Ok(uso_vacio());
         }
-        let entrada = self.entrada_del_grupo(proyecto, objetivo, "ideas", instrucciones::IDEAS)?;
-        let (validadas, uso) =
-            completar_validado(&entrada.prompt, CIERRE_CORRECCION_CAMBIO, completar, |texto| {
-                validar_ideas(texto, &entrada.refs, &proyecto.componentes)
-            })?;
+        let entrada = self.entrada_del_grupo(
+            proyecto,
+            objetivo,
+            "ideas",
+            instrucciones::ideas(self.idioma),
+        )?;
+        let (validadas, uso) = completar_validado(
+            &entrada.prompt,
+            instrucciones::cierre_correccion_cambio(self.idioma),
+            completar,
+            |texto| validar_ideas(texto, &entrada.refs, &proyecto.componentes),
+        )?;
         let ideas: Vec<(Idea, String)> = validadas
             .into_iter()
             .map(|validada| {
@@ -166,12 +173,18 @@ impl Escriba {
         if esta_armado(&self.datos, &proyecto.slug, objetivo)? {
             return Ok(uso_vacio());
         }
-        let entrada =
-            self.entrada_del_grupo(proyecto, objetivo, "decisiones", instrucciones::DECISIONES)?;
-        let (validadas, uso) =
-            completar_validado(&entrada.prompt, CIERRE_CORRECCION_CAMBIO, completar, |texto| {
-                validar_decisiones(texto, &entrada.refs, &proyecto.componentes)
-            })?;
+        let entrada = self.entrada_del_grupo(
+            proyecto,
+            objetivo,
+            "decisiones",
+            instrucciones::decisiones(self.idioma),
+        )?;
+        let (validadas, uso) = completar_validado(
+            &entrada.prompt,
+            instrucciones::cierre_correccion_cambio(self.idioma),
+            completar,
+            |texto| validar_decisiones(texto, &entrada.refs, &proyecto.componentes),
+        )?;
         let decisiones: Vec<(Decision, String)> = validadas
             .into_iter()
             .map(|validada| {

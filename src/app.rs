@@ -10,7 +10,7 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 
 use crate::biblioteca::Biblioteca;
-use crate::config::Config;
+use crate::config::{Config, Idioma};
 use crate::conversaciones::{
     self, Lector, LectorAntigravity, LectorClaudeCode, LectorCodex, LectorOpenCode,
 };
@@ -24,7 +24,7 @@ use crate::servicio::herramientas::{
 };
 use crate::servicio::{
     mcp::ruta_mcp,
-    web::{ruta_web, ruta_web_con_selector},
+    web::{ruta_web, ruta_web_con_opciones},
 };
 use crate::vigilante::{LECTOR_DOCUMENTOS, Vigilante};
 
@@ -109,6 +109,7 @@ pub fn armar(
         avance: Mutex::new(()),
         exclusiones,
         datos,
+        idioma: config.idioma,
     });
 
     Ok(App {
@@ -185,7 +186,7 @@ pub fn reindexar(app: &App) -> Result<usize> {
 
 /// Une la web y MCP bajo la misma validación de host, origen y token.
 pub fn router(estado: Arc<Estado>, token: Option<String>, puerto: u16) -> Router {
-    router_con_selector(estado, None, token, puerto)
+    router_con_opciones(estado, None, Idioma::Es, token, puerto)
 }
 
 /// Igual que `router`, exponiendo también la página de selección de modelo del escriba.
@@ -195,8 +196,19 @@ pub fn router_con_selector(
     token: Option<String>,
     puerto: u16,
 ) -> Router {
-    let web = if selector_escriba.is_some() {
-        ruta_web_con_selector(estado.clone(), selector_escriba)
+    router_con_opciones(estado, selector_escriba, Idioma::Es, token, puerto)
+}
+
+/// Une MCP y Web UI configurando selector de escriba e idioma por defecto.
+pub fn router_con_opciones(
+    estado: Arc<Estado>,
+    selector_escriba: Option<Arc<SelectorProveedor>>,
+    idioma_defecto: Idioma,
+    token: Option<String>,
+    puerto: u16,
+) -> Router {
+    let web = if selector_escriba.is_some() || idioma_defecto != Idioma::Es {
+        ruta_web_con_opciones(estado.clone(), selector_escriba, idioma_defecto)
     } else {
         ruta_web(estado.clone())
     };

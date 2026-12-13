@@ -1,23 +1,23 @@
 {% extends "base.html" %}
 {% block contenido %}
-  <h1>Buscar en la biblioteca</h1>
+  <h1>{% if en %}Search library{% else %}Buscar en la biblioteca{% endif %}</h1>
   <form method="get" action="/buscar" class="busqueda">
-    <label for="q">Palabras para buscar</label>
+    <label for="q">{% if en %}Search terms{% else %}Palabras para buscar{% endif %}</label>
     <input id="q" type="search" name="q" value="{{ consulta }}">
-    <label for="proyecto">Proyecto</label>
+    <label for="proyecto">{% if en %}Project{% else %}Proyecto{% endif %}</label>
     <select id="proyecto" name="proyecto">
-      <option value="">Todos</option>
+      <option value="">{% if en %}All{% else %}Todos{% endif %}</option>
       {% for proyecto in proyectos %}
         <option value="{{ proyecto.slug }}"{% if proyecto.seleccionado %} selected{% endif %}>{{ proyecto.nombre }}</option>
       {% endfor %}
     </select>
-    <button type="submit">Buscar</button>
+    <button type="submit">{% if en %}Search{% else %}Buscar{% endif %}</button>
   </form>
   {% if hay_consulta %}
     <section aria-labelledby="resultados-titulo">
-      <h2 id="resultados-titulo">Resultados</h2>
+      <h2 id="resultados-titulo">{% if en %}Results{% else %}Resultados{% endif %}</h2>
       {% if sin_resultados %}
-        <p>No hay resultados para esta búsqueda.</p>
+        <p>{% if en %}No results for this search.{% else %}No hay resultados para esta búsqueda.{% endif %}</p>
       {% else %}
         <ol class="resultados">
           {% for resultado in resultados %}
@@ -25,7 +25,7 @@
               <article>
                 <h3><a href="{{ resultado.href }}">{{ resultado.titulo }}</a></h3>
                 <p>{{ resultado.tipo }} · {{ resultado.proyecto }} · {{ resultado.fecha }}</p>
-                <p>Identificador: <span class="texto">{{ resultado.id }}</span></p>
+                <p>{% if en %}Identifier{% else %}Identificador{% endif %}: <span class="texto">{{ resultado.id }}</span></p>
                 <p class="texto">{{ resultado.fragmento }}</p>
               </article>
             </li>

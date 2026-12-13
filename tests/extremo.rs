@@ -42,6 +42,7 @@ fn puerto_distinto(puerto: u16) -> u16 {
 
 fn config(raiz: &Path) -> Config {
     Config {
+        idioma: alejandria::config::Idioma::Es,
         servidor: ConfigServidor {
             direccion: "127.0.0.1:0".into(),
             token_env: None,

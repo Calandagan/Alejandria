@@ -30,6 +30,8 @@ pub struct ProveedorHttp {
     pub api_key_env: Option<String>,
     pub limite_seg: u64,
     pub max_tokens: Option<u32>,
+    pub precio_entrada_1m: Option<f64>,
+    pub precio_salida_1m: Option<f64>,
 }
 
 impl ProveedorHttp {
@@ -54,6 +56,8 @@ impl ProveedorHttp {
             api_key_env,
             limite_seg,
             max_tokens,
+            precio_entrada_1m: None,
+            precio_salida_1m: None,
         }
     }
 
@@ -71,6 +75,8 @@ impl ProveedorHttp {
             api_key_env: api_key_env.or_else(|| Some("ANTHROPIC_API_KEY".to_owned())),
             limite_seg,
             max_tokens: max_tokens.or(Some(MAX_TOKENS_ANTHROPIC_DEFECTO)),
+            precio_entrada_1m: None,
+            precio_salida_1m: None,
         }
     }
 
@@ -88,7 +94,15 @@ impl ProveedorHttp {
             api_key_env: api_key_env.or_else(|| Some("GEMINI_API_KEY".to_owned())),
             limite_seg,
             max_tokens,
+            precio_entrada_1m: None,
+            precio_salida_1m: None,
         }
+    }
+
+    pub fn con_precios(mut self, entrada_1m: Option<f64>, salida_1m: Option<f64>) -> Self {
+        self.precio_entrada_1m = entrada_1m;
+        self.precio_salida_1m = salida_1m;
+        self
     }
 
     fn resolver_api_key(&self) -> Result<Option<String>> {
@@ -110,6 +124,7 @@ impl ProveedorHttp {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn enviar(
         protocolo: ProtocoloHttp,
         modelo: String,
@@ -117,6 +132,8 @@ impl ProveedorHttp {
         api_key: Option<String>,
         limite_seg: u64,
         max_tokens: Option<u32>,
+        precio_entrada_1m: Option<f64>,
+        precio_salida_1m: Option<f64>,
         instrucciones: String,
         nombre_proveedor: String,
     ) -> Result<Respuesta> {
@@ -201,11 +218,20 @@ impl ProveedorHttp {
 
         let json: Value = serde_json::from_str(&texto_cuerpo)
             .with_context(|| format!("interpretar respuesta JSON de {nombre_proveedor}"))?;
-        match protocolo {
-            ProtocoloHttp::Openai => parsear_openai(&json),
-            ProtocoloHttp::Anthropic => parsear_anthropic(&json),
-            ProtocoloHttp::Gemini => parsear_gemini(&json),
+        let mut salida = match protocolo {
+            ProtocoloHttp::Openai => parsear_openai(&json)?,
+            ProtocoloHttp::Anthropic => parsear_anthropic(&json)?,
+            ProtocoloHttp::Gemini => parsear_gemini(&json)?,
+        };
+        if salida.uso.costo_usd.is_none() {
+            salida.uso.costo_usd = calcular_costo(
+                salida.uso.tokens_entrada,
+                salida.uso.tokens_salida,
+                precio_entrada_1m,
+                precio_salida_1m,
+            );
         }
+        Ok(salida)
     }
 }
 
@@ -229,11 +255,27 @@ impl Proveedor for ProveedorHttp {
             api_key,
             self.limite_seg,
             self.max_tokens,
+            self.precio_entrada_1m,
+            self.precio_salida_1m,
             instrucciones,
             self.nombre(),
         );
         ejecutar_bloqueante(futuro)
     }
+}
+
+fn calcular_costo(
+    tokens_entrada: u64,
+    tokens_salida: u64,
+    precio_entrada_1m: Option<f64>,
+    precio_salida_1m: Option<f64>,
+) -> Option<f64> {
+    if precio_entrada_1m.is_none() && precio_salida_1m.is_none() {
+        return None;
+    }
+    let entrada = (tokens_entrada as f64 / 1_000_000.0) * precio_entrada_1m.unwrap_or(0.0);
+    let salida = (tokens_salida as f64 / 1_000_000.0) * precio_salida_1m.unwrap_or(0.0);
+    Some(entrada + salida)
 }
 
 fn limpiar_url_base(url: &str) -> String {

@@ -1,46 +1,84 @@
 {% extends "base.html" %}
 {% block contenido %}
   <div class="vista-cabecera">
-    <p class="miga"><a href="/">Estantería</a></p>
-    <h1>Escriba y modelos</h1>
-    <p>Selecciona qué modelo procesará las actas, fichas y actualizaciones de componentes.</p>
+    <p class="miga"><a href="/">{% if en %}Shelf{% else %}Estantería{% endif %}</a></p>
+    <h1>{% if en %}Scribe and models{% else %}Escriba y modelos{% endif %}</h1>
+    <p>{% if en %}Choose which model processes session records, cards, and component updates.{% else %}Selecciona qué modelo procesará las actas, fichas y actualizaciones de componentes.{% endif %}</p>
   </div>
 
   <section aria-labelledby="resumen-escriba-titulo">
-    <h2 id="resumen-escriba-titulo">Estado actual</h2>
+    <h2 id="resumen-escriba-titulo">{% if en %}Current status{% else %}Estado actual{% endif %}</h2>
     <div class="escriba-resumen">
       <div class="tarjeta">
-        <p class="resumen-etiqueta">Perfil activo</p>
+        <p class="resumen-etiqueta">{% if en %}Active profile{% else %}Perfil activo{% endif %}</p>
         <p class="resumen-valor">{{ perfil_activo_nombre }}</p>
         {% if configurado %}
           <p class="resumen-detalle">{{ perfil_activo_id }} · {{ perfil_activo_tipo }}</p>
         {% else %}
-          <p class="resumen-detalle">Sin configurar en alejandria.toml</p>
+          <p class="resumen-detalle">{% if en %}Not configured in alejandria.toml{% else %}Sin configurar en alejandria.toml{% endif %}</p>
         {% endif %}
       </div>
       <div class="tarjeta">
-        <p class="resumen-etiqueta">Consumo de hoy</p>
+        <p class="resumen-etiqueta">{% if en %}Today's usage{% else %}Consumo de hoy{% endif %}</p>
         <p class="resumen-valor">{{ tokens_hoy }} tokens</p>
         <p class="resumen-detalle">
-          {{ tokens_entrada }} entrada · {{ tokens_salida }} salida{% if configurado %} · Tope {{ tope_diario }}{% endif %} · {{ costo_texto }}
+          {% if en %}
+            {{ tokens_entrada }} in · {{ tokens_salida }} out{% if configurado %} · Cap {{ tope_diario }}{% endif %} · {{ costo_texto }}
+          {% else %}
+            {{ tokens_entrada }} entrada · {{ tokens_salida }} salida{% if configurado %} · Tope {{ tope_diario }}{% endif %} · {{ costo_texto }}
+          {% endif %}
         </p>
       </div>
       <div class="tarjeta">
-        <p class="resumen-etiqueta">Cola de trabajo</p>
-        <p class="resumen-valor">{{ pendientes }} pendientes</p>
+        <p class="resumen-etiqueta">{% if en %}Work queue{% else %}Cola de trabajo{% endif %}</p>
+        <p class="resumen-valor">{{ pendientes }} {% if en %}pending{% else %}pendientes{% endif %}</p>
         <p class="resumen-detalle">
-          {{ con_error }} con error · {{ esperando_proveedor }} esperando proveedor{% if configurado %} · {{ trabajos_simultaneos }} en paralelo{% endif %}
+          {% if en %}
+            {{ con_error }} failed · {{ esperando_proveedor }} waiting provider{% if configurado %} · {{ trabajos_simultaneos }} concurrent{% endif %}
+          {% else %}
+            {{ con_error }} con error · {{ esperando_proveedor }} esperando proveedor{% if configurado %} · {{ trabajos_simultaneos }} en paralelo{% endif %}
+          {% endif %}
         </p>
       </div>
     </div>
   </section>
 
+  {% if hay_prueba %}
+    <section aria-labelledby="resultado-prueba-titulo">
+      <div class="tarjeta alerta-prueba {% if prueba_ok %}alerta-ok{% else %}alerta-error{% endif %}">
+        <div class="alerta-prueba-cabecera">
+          <strong id="resultado-prueba-titulo">
+            {% if en %}
+              Model test ({{ prueba_perfil }})
+            {% else %}
+              Prueba de modelo ({{ prueba_perfil }})
+            {% endif %}
+          </strong>
+          <span class="estado {% if prueba_ok %}estado-ok{% else %}estado-aviso{% endif %}">
+            {% if prueba_ok %}OK · {{ prueba_duracion_ms }} ms{% else %}{% if en %}Failed{% else %}Error{% endif %} · {{ prueba_duracion_ms }} ms{% endif %}
+          </span>
+        </div>
+        {% if prueba_ok %}
+          <p class="resumen-detalle">
+            {% if en %}Tokens{% else %}Tokens{% endif %}: {{ prueba_tokens_entrada }} / {{ prueba_tokens_salida }}
+          </p>
+        {% endif %}
+        <p class="perfil-detalle">{{ prueba_detalle }}</p>
+      </div>
+    </section>
+  {% endif %}
+
   <section aria-labelledby="perfiles-titulo">
-    <h2 id="perfiles-titulo">Perfiles configurados</h2>
+    <h2 id="perfiles-titulo">{% if en %}Configured profiles{% else %}Perfiles configurados{% endif %}</h2>
     {% if !configurado %}
       <div class="tarjeta">
-        <p>El escriba no está configurado todavía. Las actas registradas permanecen pendientes.</p>
-        <p>Añade una sección <code>[escriba]</code> y uno o más bloques <code>[escriba.perfiles.&lt;nombre&gt;]</code> en <code>alejandria.toml</code> (CLI local, OpenAI/Ollama, Anthropic o Gemini).</p>
+        {% if en %}
+          <p>The scribe is not configured yet. Filed session records stay pending.</p>
+          <p>Add an <code>[escriba]</code> section and one or more <code>[escriba.perfiles.&lt;name&gt;]</code> tables in <code>alejandria.toml</code> (local CLI, OpenAI/Ollama, Anthropic, or Gemini).</p>
+        {% else %}
+          <p>El escriba no está configurado todavía. Las actas registradas permanecen pendientes.</p>
+          <p>Añade una sección <code>[escriba]</code> y uno o más bloques <code>[escriba.perfiles.&lt;nombre&gt;]</code> en <code>alejandria.toml</code> (CLI local, OpenAI/Ollama, Anthropic o Gemini).</p>
+        {% endif %}
       </div>
     {% else %}
       <div class="perfiles-grid">
@@ -52,7 +90,7 @@
                 <p class="perfil-id">{{ perfil.id }} · {{ perfil.tipo }}</p>
               </div>
               {% if perfil.activo %}
-                <span class="estado estado-ok">Activo</span>
+                <span class="estado estado-ok">{% if en %}Active{% else %}Activo{% endif %}</span>
               {% endif %}
             </div>
 
@@ -61,24 +99,64 @@
             <div class="perfil-pie">
               {% if perfil.tiene_api_key_env %}
                 {% if perfil.api_key_lista %}
-                  <span class="estado estado-ok">{{ perfil.api_key_env }} lista</span>
+                  <span class="estado estado-ok">{% if en %}{{ perfil.api_key_env }} ready{% else %}{{ perfil.api_key_env }} lista{% endif %}</span>
                 {% else %}
-                  <span class="estado estado-aviso">Falta {{ perfil.api_key_env }}</span>
+                  <span class="estado estado-aviso">{% if en %}Missing {{ perfil.api_key_env }}{% else %}Falta {{ perfil.api_key_env }}{% endif %}</span>
                 {% endif %}
               {% else %}
-                <span class="perfil-sin-clave">Sin API key requerida</span>
+                <span class="perfil-sin-clave">{% if en %}No API key required{% else %}Sin API key requerida{% endif %}</span>
               {% endif %}
 
-              {% if !perfil.activo %}
-                <form method="post" action="/escriba/perfil">
+              <div class="perfil-acciones">
+                <form method="post" action="/escriba/probar">
                   <input type="hidden" name="perfil" value="{{ perfil.id }}">
-                  <button type="submit" class="btn-primario">Usar este modelo</button>
+                  <button type="submit" class="btn-secundario">{% if en %}Test{% else %}Probar{% endif %}</button>
                 </form>
-              {% endif %}
+                {% if !perfil.activo %}
+                  <form method="post" action="/escriba/perfil">
+                    <input type="hidden" name="perfil" value="{{ perfil.id }}">
+                    <button type="submit" class="btn-primario">{% if en %}Use this model{% else %}Usar este modelo{% endif %}</button>
+                  </form>
+                {% endif %}
+              </div>
             </div>
           </article>
         {% endfor %}
       </div>
+    {% endif %}
+  </section>
+
+  <section aria-labelledby="errores-titulo">
+    <div class="trabajos-error-cabecera">
+      <h2 id="errores-titulo">{% if en %}Failed jobs{% else %}Trabajos con error{% endif %}</h2>
+      {% if con_error > 0 %}
+        <form method="post" action="/escriba/reintentar">
+          <input type="hidden" name="objetivo" value="todos">
+          <button type="submit" class="btn-secundario">{% if en %}Retry all{% else %}Reintentar todos{% endif %}</button>
+        </form>
+      {% endif %}
+    </div>
+    {% if con_error == 0 %}
+      <div class="tarjeta">
+        <p class="vacio">{% if en %}No failed jobs in the queue.{% else %}No hay trabajos con error en la cola.{% endif %}</p>
+      </div>
+    {% else %}
+      <ul class="trabajos-error-lista">
+        {% for trabajo in trabajos_error %}
+          <li class="trabajo-error-item">
+            <div class="trabajo-error-info">
+              <strong>{{ trabajo.proyecto }} · {{ trabajo.objetivo }}</strong>
+              <span class="perfil-id">{{ trabajo.tipo }} · {% if en %}{{ trabajo.intentos }} attempts{% else %}{{ trabajo.intentos }} intentos{% endif %}</span>
+              <p class="perfil-detalle">{{ trabajo.error }}</p>
+            </div>
+            <form method="post" action="/escriba/reintentar">
+              <input type="hidden" name="objetivo" value="{{ trabajo.objetivo }}">
+              <input type="hidden" name="proyecto" value="{{ trabajo.proyecto }}">
+              <button type="submit" class="btn-secundario">{% if en %}Retry{% else %}Reintentar{% endif %}</button>
+            </form>
+          </li>
+        {% endfor %}
+      </ul>
     {% endif %}
   </section>
 {% endblock %}

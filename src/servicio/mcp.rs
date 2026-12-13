@@ -36,85 +36,84 @@ impl Servidor {
 
 #[derive(Deserialize, JsonSchema)]
 struct BuscarParametros {
-    /// Palabras o frase para buscar en la biblioteca.
-    // `texto` era el nombre anterior; la spec dice `consulta`.
+    /// Words or phrase to search in the library.
+    // `texto` was the previous field name; the spec uses `consulta`.
     #[serde(alias = "texto")]
     consulta: String,
-    /// Nombre o slug del proyecto que se desea limitar.
+    /// Optional project name or slug filter.
     proyecto: Option<String>,
-    /// Tipo: acta, cambio, ficha, conversacion, doc_proyecto, idea, decision o componente.
+    /// Document type: acta, cambio, ficha, conversacion, doc_proyecto, idea, decision, or componente.
     tipo: Option<String>,
-    /// Herramienta que registró el documento.
+    /// Tool that recorded the document.
     agente: Option<String>,
-    /// Fecha inicial inclusiva, AAAA-MM-DD o RFC 3339 UTC.
+    /// Inclusive start date, YYYY-MM-DD or RFC 3339 UTC.
     desde: Option<String>,
-    /// Fecha final inclusiva, AAAA-MM-DD o RFC 3339 UTC.
+    /// Inclusive end date, YYYY-MM-DD or RFC 3339 UTC.
     hasta: Option<String>,
-    /// Cantidad máxima de resultados (10 por defecto, 50 como máximo).
+    /// Maximum number of results (default 10, max 50).
     #[serde(default = "limite_por_defecto")]
     limite: usize,
 }
 
 #[derive(Deserialize, JsonSchema)]
 struct DondeQuedamosParametros {
-    /// Nombre o slug del proyecto.
+    /// Project name or slug.
     proyecto: String,
 }
 
 #[derive(Deserialize, JsonSchema)]
 struct LeerParametros {
-    /// Id del documento (A-…, C-…, I-…, D-…, COMP:<slug>:<componente>, FICHA:<slug>,
-    /// conv:<herramienta>:<sesion> con #m<n> opcional, doc:<ruta>) o la ruta absoluta de un
-    /// documento.
-    // `id` era el nombre anterior; la spec dice `id_o_ruta`.
+    /// Document id (A-…, C-…, I-…, D-…, COMP:<slug>:<component>, FICHA:<slug>,
+    /// conv:<tool>:<session> with optional #m<n>, doc:<path>) or an absolute document path.
+    // `id` was the previous field name; the spec uses `id_o_ruta`.
     #[serde(alias = "id")]
     id_o_ruta: String,
-    /// Nivel de detalle: resumen (por defecto), completo o fuentes.
+    /// Detail level: resumen (default), completo, or fuentes.
     #[serde(default = "nivel_por_defecto")]
     nivel: String,
 }
 
 #[derive(Deserialize, JsonSchema)]
 struct HistorialParametros {
-    /// Nombre o slug del proyecto.
+    /// Project name or slug.
     proyecto: String,
-    /// Ruta relativa o absoluta del archivo.
+    /// Relative or absolute file path.
     ruta: String,
 }
 
 #[derive(Deserialize, JsonSchema)]
 struct RegistrarActaParametros {
-    /// Slug o nombre del proyecto.
+    /// Project slug or name.
     proyecto: String,
-    /// Modelo que atendió la sesión.
+    /// Model handling the session.
     modelo: String,
-    /// Carpeta de trabajo, en ruta absoluta y sin `..`, dentro de una ubicación del proyecto.
+    /// Working folder as an absolute path without `..`, inside one of the project locations.
     carpeta: String,
-    /// Qué se hizo.
+    /// What was done in this session.
     que_hice: String,
-    /// Por qué se hizo.
+    /// Why it was done.
     por_que: String,
-    /// Verificación realizada.
+    /// Verification or tests performed.
     verificacion: String,
-    /// Pendiente que queda.
+    /// Remaining or pending work.
     pendiente: String,
-    /// Rutas absolutas, o relativas a la raíz del repositorio.
+    /// Touched file paths, absolute or relative to the repository root.
     archivos: Option<Vec<String>>,
-    /// Ideas para más adelante.
+    /// Ideas to explore later.
     ideas: Option<String>,
-    /// Id de sesión de conversación.
+    /// Conversation session id.
     sesion: Option<String>,
 }
 
 #[tool_router]
 impl Servidor {
-    #[tool(description = "Lista proyectos y la primera línea de cada ficha.")]
+    #[tool(description = "List registered projects and the first line of each project card.")]
     async fn proyectos(&self) -> CallToolResult {
         let estado = self.estado.clone();
         ejecutar_en_bloqueante(move || herramientas::proyectos(&estado)).await
     }
 
-    #[tool(description = "Muestra la ficha, los componentes con página, los últimos cambios, los pendientes y las ideas a medias del proyecto.")]
+    #[tool(description = "Return where we left off for a project: card summary, components with pages, recent changes, pending items, and half-done ideas.")]
     async fn donde_quedamos(
         &self,
         Parameters(parametros): Parameters<DondeQuedamosParametros>,
@@ -126,7 +125,7 @@ impl Servidor {
         .await
     }
 
-    #[tool(description = "Busca actas, cambios, ideas, decisiones, componentes, fichas, conversaciones y documentos.")]
+    #[tool(description = "Search session records, change entries, ideas, decisions, components, project cards, conversations, and docs.")]
     async fn buscar(
         &self,
         Parameters(parametros): Parameters<BuscarParametros>,
@@ -157,7 +156,7 @@ impl Servidor {
         .await
     }
 
-    #[tool(description = "Lee un documento como resumen, completo o con sus fuentes.")]
+    #[tool(description = "Read a document as summary (`resumen`), full (`completo`), or with its sources (`fuentes`).")]
     async fn leer(&self, Parameters(parametros): Parameters<LeerParametros>) -> CallToolResult {
         let estado = self.estado.clone();
         ejecutar_en_bloqueante(move || {
@@ -166,7 +165,7 @@ impl Servidor {
         .await
     }
 
-    #[tool(description = "Consulta el historial de cambios de un archivo del proyecto.")]
+    #[tool(description = "Inspect the change history of a project file.")]
     async fn historial_archivo(
         &self,
         Parameters(parametros): Parameters<HistorialParametros>,
@@ -178,7 +177,7 @@ impl Servidor {
         .await
     }
 
-    #[tool(description = "Registra un acta filtrada y la deja en la cola del escriba.")]
+    #[tool(description = "File a secret-filtered session record (`acta`) and queue it for the scribe.")]
     async fn registrar_acta(
         &self,
         context: RequestContext<RoleServer>,

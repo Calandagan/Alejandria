@@ -347,9 +347,11 @@ powershell -ExecutionPolicy Bypass -File scripts\quitar-inicio.ps1
 | `alejandria reconstruir <slug> --aprobar <tokens>` | Approves the reconstruction with a token budget. |
 | `alejandria reconstruir <slug>` | Prints the progress of an approved reconstruction. |
 
-### Choosing the scribe model
+### Choosing the scribe model and language
 
-The default `[escriba]` configuration runs `claude` CLI (`haiku`), but you can define multiple profiles under `[escriba.perfiles.<id>]` in `alejandria.toml` mixing CLI commands (`tipo = "comando"`) and direct HTTP APIs (`tipo = "openai"` for OpenAI/Ollama/compatible servers, `tipo = "anthropic"`, `tipo = "gemini"`). API keys are never stored in the config file: point `api_key_env` to an environment variable name instead (local OpenAI-compatible endpoints such as Ollama can omit `api_key_env`). Switch the active model at any time from **`/escriba`** in the web UI or with **`alejandria modelo <perfil>`** (persisted in `datos/escriba/perfil_activo.txt`).
+- **Language (`idioma`):** `alejandria.example.toml` defaults to `idioma = "en"` so generated scribe entries, project cards, component pages, and the web UI start in **English** (set `idioma = "es"` if you prefer Spanish, and switch anytime with the `EN | ES` toggle in the web UI). Agents can also talk to Alejandría's MCP server in any language.
+- **Model & provider profiles:** The default `[escriba]` configuration runs `claude` CLI (`haiku`), or you can define multiple profiles under `[escriba.perfiles.<id>]` mixing CLI commands (`tipo = "comando"`) and direct HTTP APIs (`tipo = "openai"` for OpenAI/Ollama/compatible servers, `tipo = "anthropic"`, `tipo = "gemini"`). Optional `precio_entrada_1m` / `precio_salida_1m` fields estimate daily USD cost for HTTP APIs. API keys are never stored in the config file: point `api_key_env` to an environment variable name instead (local OpenAI-compatible endpoints such as Ollama can omit `api_key_env`).
+- **Hot switching, testing, and retries:** Visit **`/escriba`** in the web UI (or run **`alejandria modelo <perfil>`**) to switch profiles in hot, run a live **Test** check on any profile, and inspect or retry failed scribe jobs.
 
 ### Rebuilding a project's history
 
@@ -496,9 +498,7 @@ Before touching a file with history, call `historial_archivo`. At the end, call 
 
 ## A note on language
 
-Alejandría was written by a Spanish-speaking developer, so the code, the CLI messages, the configuration keys
-and the MCP tool names are currently in **Spanish**. This README is in English, and an English interface is
-being considered. A short glossary:
+You can choose the output and web UI language: set `idioma = "en"` (the default in `alejandria.example.toml`) or `idioma = "es"` in `alejandria.toml`, or use the `EN | ES` toggle in the web UI. MCP tool descriptions are in English, while the stable tool identifiers, configuration keys, and Rust internals use Spanish terminology for backward compatibility. A short glossary:
 
 | Spanish | English |
 | --- | --- |

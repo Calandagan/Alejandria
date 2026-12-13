@@ -1,16 +1,16 @@
 {% extends "base.html" %}
 {% block contenido %}
-  <h1>Estantería de proyectos</h1>
-  <p>Elige un proyecto para consultar su ficha, sus pendientes y su línea de tiempo.</p>
+  <h1>{% if en %}Project shelf{% else %}Estantería de proyectos{% endif %}</h1>
+  <p>{% if en %}Choose a project to view its card, pending work, and timeline.{% else %}Elige un proyecto para consultar su ficha, sus pendientes y su línea de tiempo.{% endif %}</p>
   {% if sin_proyectos %}
-    <p>No hay proyectos registrados todavía.</p>
+    <p>{% if en %}No projects registered yet.{% else %}No hay proyectos registrados todavía.{% endif %}</p>
   {% else %}
     <ul class="lista-proyectos">
       {% for proyecto in proyectos %}
         <li>
           <article>
             <h2><a href="/p/{{ proyecto.slug }}">{{ proyecto.nombre }}</a></h2>
-            <p>Proyecto: {{ proyecto.slug }}</p>
+            <p>{% if en %}Project{% else %}Proyecto{% endif %}: {{ proyecto.slug }}</p>
             <p class="texto">{{ proyecto.primera_linea }}</p>
           </article>
         </li>

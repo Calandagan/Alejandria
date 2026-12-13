@@ -506,6 +506,7 @@ fn acta_registrada_por_mcp_sirve_al_escriba() {
         avance: Mutex::new(()),
         exclusiones: Exclusiones::desde(&[], temporal.path()).unwrap(),
         datos: temporal.path().to_path_buf(),
+        idioma: alejandria::config::Idioma::Es,
     };
     escriba
         .procesar_acta(&trabajo.proyecto, &trabajo.objetivo)
@@ -1805,6 +1806,7 @@ fn buscar_filtra_por_tipo_idea() {
 
 fn configuracion(raiz: &Path) -> Config {
     Config {
+        idioma: alejandria::config::Idioma::Es,
         servidor: ConfigServidor { direccion: "127.0.0.1:0".into(), token_env: None },
         rutas: ConfigRutas { datos: "datos".into() },
         vigilante: ConfigVigilante {
