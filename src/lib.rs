@@ -6,6 +6,7 @@ pub mod documento;
 pub mod escriba;
 pub mod git;
 pub mod indice;
+pub mod init;
 pub mod modelo;
 pub mod proyectos;
 pub mod reconstruccion;

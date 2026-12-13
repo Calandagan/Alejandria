@@ -13,9 +13,12 @@ use serde::Deserialize;
 
 use crate::config::Idioma;
 use crate::documento::huella;
+use crate::reconstruccion;
 use crate::servicio::herramientas::{
     EntradaProyecto, Estado, ResumenProyecto, SenalProyecto, donde_quedamos_estructurado,
 };
+
+use super::escriba::{ReconstruccionVista, reconstruccion_vista};
 
 use super::comun::{
     AUTOR_WEB, FormularioRevision, en_bloqueante, error_interno, huella_enviada, no_encontrado,
@@ -80,6 +83,8 @@ struct ProyectoTemplate<'a> {
     ficha_revisada: bool,
     /// Huella del texto de `FICHA.md` que se leyó para esta página; el botón de revisar la devuelve.
     huella_ficha: String,
+    /// Estado de la reconstrucción aprobada del proyecto (0 o 1 elementos).
+    reconstruccion: Vec<ReconstruccionVista>,
 }
 
 /// Si una persona ya revisó la ficha tal como está ahora.
@@ -172,10 +177,17 @@ pub(super) async fn proyecto(
             .into_iter()
             .map(|(pagina, _)| pagina.componente)
             .collect();
-        Ok(Some((resumen, componentes, revision)))
+        let mut rec_vista = Vec::new();
+        if let Some(datos_raiz) = estado.biblioteca.raiz().parent()
+            && let Some(rec) =
+                reconstruccion::estado_estructurado(&estado.indice, datos_raiz, &slug_buscado)?
+        {
+            rec_vista.push(reconstruccion_vista(resumen.nombre.clone(), rec));
+        }
+        Ok(Some((resumen, componentes, revision, rec_vista)))
     })
     .await;
-    let (resumen, componentes, (revision, huella_ficha)) = match datos {
+    let (resumen, componentes, (revision, huella_ficha), reconstruccion) = match datos {
         Ok(Some(datos)) => datos,
         Ok(None) => return no_encontrado().await,
         Err(error) => return error_interno("ficha del proyecto", error),
@@ -253,6 +265,7 @@ pub(super) async fn proyecto(
         revision_ficha: revision.texto(en),
         ficha_revisada: matches!(revision, RevisionFicha::Revisada),
         huella_ficha,
+        reconstruccion,
     })
 }
 

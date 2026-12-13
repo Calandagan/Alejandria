@@ -248,17 +248,18 @@ secret-filter canaries.
 - a basic web page.
 
 **Milestone 2. Rebuilding a project's history: in progress.**
-- Reconstruct a full project history from its documents and past conversations, starting with a cost estimate (**implemented**, with parallel scribe jobs and `--rehacer`).
+- Reconstruct a full project history from its documents and past conversations, starting with a cost estimate (**implemented**, with parallel scribe jobs, `--rehacer`, and live web progress/retry controls).
 - Readers for **OpenCode** and **Antigravity** (**implemented**, under active hardening against live format updates).
 - An explicit per-connection agent identifier (**implemented**: `?agente=...` query parameter or `X-Alejandria-Agente` header on `/mcp`, plus `claude_code` normalization).
 - Anchoring each session record to its exact point in the conversation (**implemented**: timestamp windowing between consecutive session records).
-- Known issues from reviews: reader gaps, scale, and small presentation details (**in progress**).
+- Guided CLI onboarding (`alejandria init`) and bilingual English/Spanish web UI & selectable scribe profiles (`EN | ES`, OpenAI/Anthropic/Gemini/Ollama) (**implemented**).
+- Known issues from reviews: reader edge-cases, scale benchmarks on large histories, and remaining polish (**in progress**).
 
 **Milestone 3. The rest: planned.**
 - Semantic search, only if the measurements show that keyword search is not enough.
-- The remaining web views.
-- Optional hooks.
-- Several projects.
+- The remaining web views (**implemented**: project overview, timeline, ideas board, decisions, conversations, components, search, `/escriba`).
+- Optional hooks (**templates added** in [`hooks/`](hooks/README.md) for Claude Code, Codex, OpenCode, and `AGENTS.md`).
+- Several projects (**supported** via `alejandria init --project <path>`).
 
 **Later.** Optionally move the library to a private VPS.
 
@@ -290,10 +291,10 @@ secret-filter canaries.
 git clone https://github.com/Calandagan/Alejandria.git
 cd Alejandria
 cargo build --release
-copy alejandria.example.toml alejandria.toml   # then edit the paths
+.\target\release\alejandria.exe init --project C:/code/my-project
 ```
 
-Register a project by creating `datos/biblioteca/<slug>/proyecto.toml`:
+`alejandria init` generates a valid `alejandria.toml` (defaulting to `idioma = "en"`), detects local Claude Code / Codex / OpenCode / Antigravity transcript folders read-only, and registers the project under `datos/biblioteca/<slug>/proyecto.toml` with Git branch and seed doc (`README.md`, `AGENTS.md`, etc.) auto-detection. Pass `--language es` for Spanish, or copy `alejandria.example.toml` manually if you prefer:
 
 ```toml
 nombre = "My Project"
@@ -337,6 +338,7 @@ powershell -ExecutionPolicy Bypass -File scripts\quitar-inicio.ps1
 
 | Command | What it does |
 | --- | --- |
+| `alejandria init [--idioma en\|es] [--proyecto <ruta>]` | Generates `alejandria.toml`, detects local agent transcript folders read-only, and optionally creates a project's `proyecto.toml` (English aliases `--language`, `--project`, `--name`, `--components`, `--branch`, `--force`). |
 | `alejandria servir` | Starts the library, the HTTP server (MCP + web), the watcher and the scribe. |
 | `alejandria estado` | Shows the scribe's active profile, queue, errors, jobs waiting for the provider, and today's usage. |
 | `alejandria modelo [perfil]` | Lists the configured scribe model profiles or switches the active one. |
@@ -490,7 +492,7 @@ Antigravity (`~/.gemini/config/mcp_config.json`):
 
 If an MCP client reports a generic client name, pass `?agente=<tool>` in the URL (for example `http://127.0.0.1:8090/mcp?agente=antigravity`) or send the `X-Alejandria-Agente` header.
 
-Then tell your agents to use it. Add a short block to the project's `AGENTS.md` / `CLAUDE.md`:
+Then tell your agents to use it (or copy the ready-to-use snippets and optional non-blocking Stop hook scripts in [`hooks/`](hooks/README.md)). Add a short block to the project's `AGENTS.md` / `CLAUDE.md`:
 
 ```markdown
 This project is in Alejandría (project: `my-project`). At the start of a session, call `donde_quedamos`.

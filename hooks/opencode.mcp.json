@@ -1,0 +1,10 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "alejandria": {
+      "type": "remote",
+      "url": "http://127.0.0.1:8090/mcp?agente=opencode",
+      "enabled": true
+    }
+  }
+}

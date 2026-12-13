@@ -5,8 +5,11 @@ use std::sync::Arc;
 use alejandria::biblioteca::Biblioteca;
 use alejandria::config::{Config, Idioma};
 use alejandria::conversaciones::{Conversacion, Mensaje, Rol, guardar_copia};
+use alejandria::escriba::FALLO_VALIDACION;
 use alejandria::escriba::selector::SelectorProveedor;
 use alejandria::indice::{DocIndexado, Indice, TipoDoc, TipoTrabajo};
+use alejandria::proyectos::cargar_proyectos;
+use alejandria::reconstruccion;
 use alejandria::modelo::{
     Acta, Agente, Cambio, Decision, EstadoDecision, EstadoIdea, EstadoIntegracion, Idea, Origen,
     PaginaComponente, Prueba, ResultadoPrueba, Ubicacion, Verificacion,
@@ -2078,4 +2081,190 @@ async fn escriba_web_cambia_idioma_escriba_en_caliente() {
         html.contains("name=\"idioma\" value=\"en\" class=\"tema-opcion btn-primario\" aria-pressed=\"true\""),
         "{html}"
     );
+}
+
+#[tokio::test]
+async fn escriba_y_proyecto_muestran_progreso_de_reconstruccion_en_ambos_idiomas() {
+    let banco = Banco::nuevo();
+    let router = ruta_web(banco.estado.clone());
+    let host_local = format!("127.0.0.1:{}", banco.puerto);
+    let origen_local = format!("http://127.0.0.1:{}", banco.puerto);
+
+    // Sin reconstrucción aprobada: /p/atlas y /escriba no muestran tarjetas de reconstrucción.
+    for uri in ["/p/atlas", "/escriba"] {
+        let resp = router
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri(uri)
+                    .header("cookie", "alejandria_idioma=en")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let html = String::from_utf8(
+            axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(!html.contains("reconstruccion-progreso"), "{uri}: {html}");
+    }
+
+    // Indexa un documento para poder estimar y aprobar la reconstrucción de `atlas`.
+    banco
+        .estado
+        .indice
+        .indexar(&DocIndexado {
+            id: "doc:README.md".into(),
+            proyecto: PROYECTO.into(),
+            tipo: TipoDoc::DocProyecto,
+            titulo: "README".into(),
+            cuerpo: "# Atlas\nDocumentación inicial".into(),
+            ruta: "README.md".into(),
+            fecha: "2026-12-05T12:00:00Z".into(),
+            agente: None,
+        })
+        .unwrap();
+
+    let proyecto = cargar_proyectos(banco.estado.biblioteca.raiz())
+        .unwrap()
+        .into_iter()
+        .find(|p| p.slug == PROYECTO)
+        .unwrap();
+    let datos_raiz = banco._temporal.path();
+    reconstruccion::estimar(
+        &banco.estado.indice,
+        banco.estado.biblioteca.raiz(),
+        &proyecto,
+        datos_raiz,
+        Utc::now(),
+    )
+    .unwrap();
+    reconstruccion::aprobar(&banco.estado.indice, &proyecto, datos_raiz, 250_000, Utc::now())
+        .unwrap();
+
+    // Omitimos L0001 por validación y dejamos un segundo trabajo detenido en error.
+    let lote_omitido = banco.estado.indice.tomar_trabajo(Utc::now()).unwrap().unwrap();
+    banco
+        .estado
+        .indice
+        .fallar_trabajo(lote_omitido.id, FALLO_VALIDACION, None)
+        .unwrap();
+    let detenido_id = banco
+        .estado
+        .indice
+        .encolar(TipoTrabajo::ReconstruirLectura, PROYECTO, "L0002")
+        .unwrap();
+    let detenido = banco.estado.indice.tomar_trabajo(Utc::now()).unwrap().unwrap();
+    assert_eq!(detenido.id, detenido_id);
+    banco
+        .estado
+        .indice
+        .fallar_trabajo(detenido.id, "timeout del proveedor", None)
+        .unwrap();
+
+    // Vista EN en /escriba y /p/atlas.
+    let resp_escriba_en = router
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/escriba")
+                .header("cookie", "alejandria_idioma=en")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let html_escriba_en = String::from_utf8(
+        axum::body::to_bytes(resp_escriba_en.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(html_escriba_en.contains("Reconstructions"), "{html_escriba_en}");
+    assert!(html_escriba_en.contains("Paused"), "{html_escriba_en}");
+    assert!(html_escriba_en.contains("Batches 0/1"), "{html_escriba_en}");
+    assert!(html_escriba_en.contains("250000"), "{html_escriba_en}");
+    assert!(html_escriba_en.contains("Retry paused"), "{html_escriba_en}");
+    assert!(html_escriba_en.contains(&lote_omitido.objetivo), "{html_escriba_en}");
+
+    let resp_proy_en = router
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/p/atlas")
+                .header("cookie", "alejandria_idioma=en")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let html_proy_en = String::from_utf8(
+        axum::body::to_bytes(resp_proy_en.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(html_proy_en.contains("Reconstruction"), "{html_proy_en}");
+    assert!(html_proy_en.contains("reconstruccion-progreso"), "{html_proy_en}");
+    assert!(html_proy_en.contains("Retry paused (1)"), "{html_proy_en}");
+
+    // Vista ES en /p/atlas.
+    let resp_proy_es = router
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/p/atlas")
+                .header("cookie", "alejandria_idioma=es")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let html_proy_es = String::from_utf8(
+        axum::body::to_bytes(resp_proy_es.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(html_proy_es.contains("Reconstrucción"), "{html_proy_es}");
+    assert!(html_proy_es.contains("Reintentar detenidos (1)"), "{html_proy_es}");
+
+    // Reintentar desde /p/atlas redirige de vuelta a /p/atlas y despeja detenidos/omitidos.
+    let reintento = banco
+        .enviar(
+            router.clone(),
+            "/escriba/reintentar",
+            &[("host", &host_local), ("origin", &origen_local)],
+            "objetivo=todos&proyecto=atlas&volver=%2Fp%2Fatlas",
+        )
+        .await;
+    assert_eq!(reintento.estado, 303);
+    assert_eq!(reintento.ubicacion.as_deref(), Some("/p/atlas"));
+
+    let resp_tras = router
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/p/atlas")
+                .header("cookie", "alejandria_idioma=en")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let html_tras = String::from_utf8(
+        axum::body::to_bytes(resp_tras.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(html_tras.contains("Running"), "{html_tras}");
+    assert!(!html_tras.contains("Retry paused"), "{html_tras}");
 }

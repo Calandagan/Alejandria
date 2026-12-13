@@ -18,9 +18,10 @@ use tracing_subscriber::registry::LookupSpan;
 use tracing_subscriber::{EnvFilter, Layer, prelude::*};
 
 use alejandria::app::{self, App};
-use alejandria::config::Config;
+use alejandria::config::{Config, Idioma};
 use alejandria::escriba::proveedor::Proveedor;
 use alejandria::escriba::selector::SelectorProveedor;
+use alejandria::init::{self, OpcionesInit, OpcionesProyectoInit};
 use alejandria::proyectos::cargar_proyectos;
 use alejandria::reconstruccion;
 use alejandria::secretos::Filtro;
@@ -73,6 +74,36 @@ enum Comando {
         #[arg(value_name = "PERFIL")]
         perfil: Option<String>,
     },
+    /// Generate `alejandria.toml`, detect local agent logs, and optionally register a project.
+    Init {
+        /// Default language (`en` or `es`).
+        #[arg(long, alias = "language", value_name = "LANG")]
+        idioma: Option<String>,
+        /// Loopback HTTP/MCP bind address.
+        #[arg(long, alias = "address", default_value = "127.0.0.1:8090")]
+        direccion: String,
+        /// Folder for library Markdown, SQLite index, scribe work, and logs.
+        #[arg(long, alias = "data", default_value = "datos")]
+        datos: String,
+        /// Optional repository or folder path to register as a project.
+        #[arg(long, alias = "project", value_name = "PATH")]
+        proyecto: Option<PathBuf>,
+        /// Display name for the registered project (requires `--proyecto`).
+        #[arg(long, alias = "name", requires = "proyecto")]
+        nombre: Option<String>,
+        /// Slug for the registered project (requires `--proyecto`).
+        #[arg(long, requires = "proyecto")]
+        slug: Option<String>,
+        /// Comma-separated components for the project (requires `--proyecto`).
+        #[arg(long, alias = "components", value_delimiter = ',', requires = "proyecto")]
+        componentes: Vec<String>,
+        /// Primary Git branch for the project (requires `--proyecto`).
+        #[arg(long, alias = "branch", requires = "proyecto")]
+        rama: Option<String>,
+        /// Overwrite existing `alejandria.toml` or `proyecto.toml`.
+        #[arg(long, alias = "force")]
+        forzar: bool,
+    },
 }
 
 fn main() -> Result<ExitCode> {
@@ -82,9 +113,41 @@ fn main() -> Result<ExitCode> {
         return Ok(ExitCode::FAILURE);
     }
     let raiz = env::current_dir().context("obtener la carpeta actual")?;
+    let hogar = hogar_usuario();
+    if let Comando::Init {
+        idioma,
+        direccion,
+        datos,
+        proyecto,
+        nombre,
+        slug,
+        componentes,
+        rama,
+        forzar,
+    } = cli.comando
+    {
+        return match ejecutar_init(
+            &raiz,
+            hogar,
+            idioma,
+            direccion,
+            datos,
+            proyecto,
+            nombre,
+            slug,
+            componentes,
+            rama,
+            forzar,
+        ) {
+            Ok(()) => Ok(ExitCode::SUCCESS),
+            Err(error) => {
+                eprintln!("{error:#}");
+                Ok(ExitCode::FAILURE)
+            }
+        };
+    }
     let ruta_config = raiz.join("alejandria.toml");
     let config = Config::cargar(&ruta_config)?;
-    let hogar = hogar_usuario();
     let datos = config.resolver(&raiz, &hogar, &config.rutas.datos);
     let registros = configurar_registros(&datos)?;
     registrar_panicos();
@@ -216,7 +279,84 @@ async fn ejecutar(cli: Cli, config: &Config, raiz: &Path, hogar: &Path) -> Resul
             }
             Ok(())
         }
+        Comando::Init { .. } => {
+            unreachable!("Comando::Init se ejecuta antes de cargar la configuración")
+        }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ejecutar_init(
+    raiz: &Path,
+    hogar: PathBuf,
+    idioma: Option<String>,
+    direccion: String,
+    datos: String,
+    proyecto: Option<PathBuf>,
+    nombre: Option<String>,
+    slug: Option<String>,
+    componentes: Vec<String>,
+    rama: Option<String>,
+    forzar: bool,
+) -> Result<()> {
+    let idioma = match idioma.as_deref() {
+        Some(codigo) => Idioma::desde_codigo(codigo)
+            .with_context(|| format!("idioma no soportado '{codigo}'; usa 'en' o 'es'"))?,
+        None => Idioma::En,
+    };
+
+    let proyecto = proyecto.map(|ruta| OpcionesProyectoInit {
+        ruta,
+        nombre,
+        slug,
+        componentes,
+        rama_principal: rama,
+    });
+
+    let hogar_opt = (!hogar.as_os_str().is_empty()).then_some(hogar);
+    let resultado = init::inicializar(&OpcionesInit {
+        raiz: raiz.to_path_buf(),
+        hogar: hogar_opt,
+        idioma,
+        direccion,
+        datos,
+        forzar,
+        proyecto,
+    })?;
+
+    if resultado.config_sobrescrita {
+        println!("Overwrote configuration: {}", resultado.ruta_config.display());
+    } else if resultado.config_creada {
+        println!("Created configuration: {}", resultado.ruta_config.display());
+    } else {
+        println!("Using existing configuration: {}", resultado.ruta_config.display());
+    }
+
+    println!(
+        "Detected agent logs (read-only): claude_code={}, codex={}, opencode={}, antigravity={}",
+        resultado.fuentes.claude_code,
+        resultado.fuentes.codex,
+        resultado.fuentes.opencode,
+        resultado.fuentes.antigravity
+    );
+
+    if let Some(p) = resultado.proyecto {
+        let accion = if p.sobrescrito { "Updated" } else { "Registered" };
+        println!(
+            "{accion} project '{}' ({}, type={}): {}",
+            p.nombre,
+            p.slug,
+            p.tipo,
+            p.ruta_archivo.display()
+        );
+        if !p.documentos_ficha.is_empty() {
+            println!("  Card seed docs: {}", p.documentos_ficha.join(", "));
+        }
+    } else {
+        println!("Next step: run `alejandria init --project <path>` to register a repository, then `alejandria servir`.");
+    }
+
+    Ok(())
 }
 
 fn armar_app(config: &Config, raiz: &Path, hogar: &Path) -> Result<App> {
@@ -738,6 +878,66 @@ mod tests {
             con_perfil.comando,
             Comando::Modelo { perfil: Some(p) } if p == "ollama_local"
         ));
+    }
+
+    #[test]
+    fn init_acepta_flags_de_config_y_proyecto() {
+        let basico = Cli::try_parse_from(["alejandria", "init"]).unwrap();
+        assert!(matches!(
+            basico.comando,
+            Comando::Init {
+                idioma: None,
+                proyecto: None,
+                forzar: false,
+                ..
+            }
+        ));
+
+        let completo = Cli::try_parse_from([
+            "alejandria",
+            "init",
+            "--language",
+            "es",
+            "--address",
+            "127.0.0.1:9090",
+            "--data",
+            "datos_local",
+            "--project",
+            "../mi-repo",
+            "--name",
+            "Mi Repo",
+            "--slug",
+            "mi-repo",
+            "--components",
+            "api,web",
+            "--branch",
+            "main",
+            "--force",
+        ])
+        .unwrap();
+        assert!(matches!(
+            completo.comando,
+            Comando::Init {
+                idioma: Some(idioma),
+                direccion,
+                datos,
+                proyecto: Some(proyecto),
+                nombre: Some(nombre),
+                slug: Some(slug),
+                componentes,
+                rama: Some(rama),
+                forzar: true,
+            } if idioma == "es"
+                && direccion == "127.0.0.1:9090"
+                && datos == "datos_local"
+                && proyecto == Path::new("../mi-repo")
+                && nombre == "Mi Repo"
+                && slug == "mi-repo"
+                && componentes == vec!["api", "web"]
+                && rama == "main"
+        ));
+
+        assert!(Cli::try_parse_from(["alejandria", "init", "--name", "SinProyecto"]).is_err());
     }
 
     #[test]

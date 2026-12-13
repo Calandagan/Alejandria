@@ -11,6 +11,8 @@ use serde::Deserialize;
 use crate::config::Idioma;
 use crate::escriba::selector::ResumenSelector;
 use crate::indice::TipoTrabajo;
+use crate::proyectos::cargar_proyectos;
+use crate::reconstruccion::{self, EstadoReconstruccion};
 use crate::servicio::herramientas::Estado;
 
 use super::comun::{en_bloqueante, error_interno, origen_local, pagina_error, renderizar, volver_a};
@@ -30,6 +32,8 @@ pub(super) struct FormularioReintento {
     objetivo: String,
     #[serde(default)]
     proyecto: String,
+    #[serde(default)]
+    volver: String,
 }
 
 #[derive(Deserialize, Default)]
@@ -47,6 +51,55 @@ struct PerfilVista {
     tiene_api_key_env: bool,
     api_key_lista: bool,
     activo: bool,
+}
+
+pub(super) struct ReconstruccionVista {
+    pub(super) slug: String,
+    pub(super) nombre: String,
+    pub(super) terminada: bool,
+    pub(super) lotes_leidos: usize,
+    pub(super) lotes_totales: usize,
+    pub(super) objetivos_armados: usize,
+    pub(super) objetivos_totales: usize,
+    pub(super) progreso_actual: usize,
+    pub(super) progreso_total: usize,
+    pub(super) tokens_usados: u64,
+    pub(super) presupuesto_tokens: u64,
+    pub(super) detenidos: usize,
+    pub(super) omitidos: Vec<String>,
+}
+
+pub(super) fn reconstruccion_vista(
+    nombre: String,
+    estado: EstadoReconstruccion,
+) -> ReconstruccionVista {
+    let progreso_total = estado
+        .lotes_totales
+        .saturating_add(estado.objetivos_totales)
+        .max(1);
+    let progreso_actual = if estado.terminada {
+        progreso_total
+    } else {
+        estado
+            .lotes_leidos
+            .saturating_add(estado.objetivos_armados)
+            .min(progreso_total)
+    };
+    ReconstruccionVista {
+        slug: estado.slug,
+        nombre,
+        terminada: estado.terminada,
+        lotes_leidos: estado.lotes_leidos,
+        lotes_totales: estado.lotes_totales,
+        objetivos_armados: estado.objetivos_armados,
+        objetivos_totales: estado.objetivos_totales,
+        progreso_actual,
+        progreso_total,
+        tokens_usados: estado.tokens_usados,
+        presupuesto_tokens: estado.presupuesto_tokens,
+        detenidos: estado.detenidos,
+        omitidos: estado.omitidos,
+    }
 }
 
 struct TrabajoErrorVista {
@@ -84,6 +137,7 @@ struct EscribaTemplate {
     prueba_tokens_salida: u64,
     prueba_detalle: String,
     perfiles: Vec<PerfilVista>,
+    reconstrucciones: Vec<ReconstruccionVista>,
     trabajos_error: Vec<TrabajoErrorVista>,
 }
 
@@ -128,7 +182,17 @@ pub(super) async fn escriba(
         let pendientes = estado.indice.trabajos_pendientes()?;
         let errores = estado.indice.trabajos_con_error(None)?;
         let esperando_proveedor = estado.indice.cantidad_trabajos_esperando_proveedor()?;
-        Ok((uso, pendientes, errores, esperando_proveedor))
+        let mut reconstrucciones = Vec::new();
+        if let Some(datos_raiz) = estado.biblioteca.raiz().parent() {
+            for proyecto in cargar_proyectos(estado.biblioteca.raiz())? {
+                if let Some(rec) =
+                    reconstruccion::estado_estructurado(&estado.indice, datos_raiz, &proyecto.slug)?
+                {
+                    reconstrucciones.push(reconstruccion_vista(proyecto.nombre, rec));
+                }
+            }
+        }
+        Ok((uso, pendientes, errores, esperando_proveedor, reconstrucciones))
     })
     .await
     {
@@ -136,7 +200,7 @@ pub(super) async fn escriba(
         Err(error) => return error_interno("escriba", error),
     };
 
-    let (uso, pendientes, errores, esperando_proveedor) = datos;
+    let (uso, pendientes, errores, esperando_proveedor, reconstrucciones) = datos;
     let con_error = errores.len();
     let trabajos_error = errores
         .into_iter()
@@ -231,6 +295,7 @@ pub(super) async fn escriba(
         prueba_tokens_salida,
         prueba_detalle,
         perfiles,
+        reconstrucciones,
         trabajos_error,
     })
 }
@@ -371,6 +436,7 @@ pub(super) async fn reintentar_trabajos(
     let estado = Arc::clone(&web.estado);
     let objetivo = datos.objetivo.trim().to_owned();
     let proyecto = datos.proyecto.trim().to_owned();
+    let destino = destino_reintento(&datos.volver);
     if let Err(error) = en_bloqueante(move || {
         let obj = (!objetivo.is_empty() && objetivo != "todos").then_some(objetivo.as_str());
         let proy = (!proyecto.is_empty()).then_some(proyecto.as_str());
@@ -380,5 +446,18 @@ pub(super) async fn reintentar_trabajos(
     {
         return error_interno("reintentar trabajos", error);
     }
-    volver_a("/escriba")
+    volver_a(&destino)
+}
+
+fn destino_reintento(volver: &str) -> String {
+    let limpia = volver.trim();
+    if let Some(slug) = limpia.strip_prefix("/p/")
+        && !slug.is_empty()
+        && slug
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+    {
+        return format!("/p/{slug}");
+    }
+    "/escriba".to_owned()
 }

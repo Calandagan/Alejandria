@@ -1,0 +1,14 @@
+{
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "powershell -NoProfile -ExecutionPolicy Bypass -File \"C:/path/to/Alejandria/hooks/claude-code-stop.ps1\""
+          }
+        ]
+      }
+    ]
+  }
+}

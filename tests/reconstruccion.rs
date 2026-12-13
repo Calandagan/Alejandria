@@ -21,11 +21,12 @@ use alejandria::modelo::{
 };
 use alejandria::proyectos::{ProyectoConfig, normalizar};
 use alejandria::reconstruccion::{
-    Contexto, EstadoManifiesto, Estimacion, Fase, Fuente, FuenteNoDisponible, Hecho, Lote,
-    Manifiesto, Plan, TOPE_LOTE_CARACTERES, TipoFuente, TipoHecho, aprobar, avanzar, cargar_hechos,
-    cargar_plan, carpeta, estimar, estimar_caracteres, guardar_hechos, guardar_manifiesto,
-    guardar_plan, hechos_en_texto, id_decision, id_idea, id_reconstruido, informe_estimacion,
-    inventario, leer_manifiesto, materializar, objetivos_de_fase, partir_en_lotes, progreso,
+    Contexto, EstadoManifiesto, EstadoReconstruccion, Estimacion, Fase, Fuente,
+    FuenteNoDisponible, Hecho, Lote, Manifiesto, Plan, TOPE_LOTE_CARACTERES, TipoFuente,
+    TipoHecho, aprobar, avanzar, cargar_hechos, cargar_plan, carpeta, estado_estructurado,
+    estimar, estimar_caracteres, guardar_hechos, guardar_manifiesto, guardar_plan,
+    hechos_en_texto, id_decision, id_idea, id_reconstruido, informe_estimacion, inventario,
+    leer_manifiesto, materializar, objetivos_de_fase, partir_en_lotes, progreso,
     sobrecosto_lectura, validar_hechos, validar_pagina_componente,
 };
 use alejandria::secretos::{Exclusiones, Filtro};
@@ -3388,4 +3389,62 @@ fn aprobar_un_proyecto_no_reabre_trabajos_de_otro_proyecto() {
         1,
         "el trabajo del otro proyecto debe seguir en error"
     );
+}
+
+#[test]
+fn estado_estructurado_refleja_progreso_omitidos_detenidos_y_fin() {
+    let inicial_taller = taller(&[(1, 2), (3, 3)], Vec::new());
+    let (indice, datos) = (&inicial_taller.escriba.indice, &inicial_taller.datos);
+    assert_eq!(estado_estructurado(indice, datos, "demo").unwrap(), None);
+
+    aprobar(indice, &inicial_taller.proyecto, datos, 500_000, Utc::now()).unwrap();
+    let inicial = estado_estructurado(indice, datos, "demo").unwrap().unwrap();
+    assert_eq!(
+        inicial,
+        EstadoReconstruccion {
+            slug: "demo".to_owned(),
+            terminada: false,
+            lotes_leidos: 0,
+            lotes_totales: 2,
+            objetivos_armados: 0,
+            objetivos_totales: 0,
+            tokens_usados: 0,
+            presupuesto_tokens: 500_000,
+            lotes_omitidos: Vec::new(),
+            objetivos_omitidos: Vec::new(),
+            omitidos: Vec::new(),
+            detenidos: 0,
+        }
+    );
+
+    let t1 = indice.tomar_trabajo(Utc::now()).unwrap().unwrap();
+    indice.fallar_trabajo(t1.id, FALLO_VALIDACION, None).unwrap();
+    let t2 = indice.tomar_trabajo(Utc::now()).unwrap().unwrap();
+    indice.fallar_trabajo(t2.id, "proveedor caído", None).unwrap();
+
+    let pausado = estado_estructurado(indice, datos, "demo").unwrap().unwrap();
+    assert!(!pausado.terminada);
+    assert_eq!(pausado.omitidos, vec![t1.objetivo.clone()]);
+    assert_eq!(pausado.detenidos, 1);
+
+    let completo = taller(
+        &[(1, 3)],
+        guion_de_reconstruccion_completa()
+            .into_iter()
+            .map(|texto| (texto, 10))
+            .collect(),
+    );
+    aprobar(&completo.escriba.indice, &completo.proyecto, &completo.datos, 1_000_000, Utc::now()).unwrap();
+    while completo.escriba.procesar_siguiente(Utc::now()).unwrap() {}
+
+    let finalizado = estado_estructurado(&completo.escriba.indice, &completo.datos, "demo")
+        .unwrap()
+        .unwrap();
+    assert!(finalizado.terminada);
+    assert_eq!(finalizado.lotes_leidos, 1);
+    assert_eq!(finalizado.lotes_totales, 1);
+    assert!(finalizado.objetivos_totales > 0);
+    assert_eq!(finalizado.objetivos_armados, finalizado.objetivos_totales);
+    assert!(finalizado.omitidos.is_empty());
+    assert_eq!(finalizado.detenidos, 0);
 }

@@ -67,6 +67,53 @@
       </div>
 
       <div class="donde-rail">
+        {% for rec in reconstruccion %}
+          <div class="tarjeta tarjeta-rail">
+            <div class="perfil-cabecera">
+              <h3>{% if en %}Reconstruction{% else %}Reconstrucción{% endif %}</h3>
+              {% if rec.terminada %}
+                <span class="estado estado-ok">{% if en %}Finished{% else %}Terminada{% endif %}</span>
+              {% else if rec.detenidos > 0 || !rec.omitidos.is_empty() %}
+                <span class="estado estado-aviso">{% if en %}Paused{% else %}Detenida{% endif %}</span>
+              {% else %}
+                <span class="estado">{% if en %}Running{% else %}En curso{% endif %}</span>
+              {% endif %}
+            </div>
+            <progress class="reconstruccion-progreso" value="{{ rec.progreso_actual }}" max="{{ rec.progreso_total }}"></progress>
+            <p class="resumen-detalle">
+              {% if en %}
+                Batches {{ rec.lotes_leidos }}/{{ rec.lotes_totales }} · Targets {{ rec.objetivos_armados }}/{{ rec.objetivos_totales }} · Tokens {{ rec.tokens_usados }} / {{ rec.presupuesto_tokens }}
+              {% else %}
+                Lotes {{ rec.lotes_leidos }}/{{ rec.lotes_totales }} · Objetivos {{ rec.objetivos_armados }}/{{ rec.objetivos_totales }} · Tokens {{ rec.tokens_usados }} / {{ rec.presupuesto_tokens }}
+              {% endif %}
+            </p>
+            {% if rec.detenidos > 0 %}
+              <form method="post" action="/escriba/reintentar" class="perfil-acciones">
+                <input type="hidden" name="objetivo" value="todos">
+                <input type="hidden" name="proyecto" value="{{ slug }}">
+                <input type="hidden" name="volver" value="/p/{{ slug }}">
+                <button type="submit" class="btn-secundario btn-compacto">{% if en %}Retry paused ({{ rec.detenidos }}){% else %}Reintentar detenidos ({{ rec.detenidos }}){% endif %}</button>
+              </form>
+            {% endif %}
+            {% if !rec.omitidos.is_empty() %}
+              <div class="reconstruccion-omitidos">
+                <span class="resumen-detalle">{% if en %}Skipped:{% else %}Omitidos:{% endif %}</span>
+                <div class="perfil-acciones">
+                  {% for item in rec.omitidos %}
+                    <form method="post" action="/escriba/reintentar">
+                      <input type="hidden" name="objetivo" value="{{ item }}">
+                      <input type="hidden" name="proyecto" value="{{ slug }}">
+                      <input type="hidden" name="volver" value="/p/{{ slug }}">
+                      <button type="submit" class="btn-secundario btn-compacto">{{ item }}</button>
+                    </form>
+                  {% endfor %}
+                </div>
+              </div>
+            {% endif %}
+            <p class="resumen-detalle"><a href="/escriba">{% if en %}View details in Scribe{% else %}Ver detalle en Escriba{% endif %}</a></p>
+          </div>
+        {% endfor %}
+
         {% if !revision_ficha.is_empty() %}
           <div class="tarjeta tarjeta-revision{% if ficha_revisada %} tarjeta-revision-ok{% endif %}">
             <p class="revision-fila">{% if en %}Card review{% else %}Revisión de la ficha{% endif %}: <span class="estado">{{ revision_ficha }}</span></p>

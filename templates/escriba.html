@@ -131,6 +131,73 @@
     {% endif %}
   </section>
 
+  {% if !reconstrucciones.is_empty() %}
+    <section aria-labelledby="reconstrucciones-titulo">
+      <h2 id="reconstrucciones-titulo">{% if en %}Reconstructions{% else %}Reconstrucciones{% endif %}</h2>
+      <div class="perfiles-grid">
+        {% for rec in reconstrucciones %}
+          <article class="perfil-card">
+            <div class="perfil-cabecera">
+              <div>
+                <h3><a href="/p/{{ rec.slug }}">{{ rec.nombre }}</a></h3>
+                <p class="perfil-id">{{ rec.slug }}</p>
+              </div>
+              {% if rec.terminada %}
+                <span class="estado estado-ok">{% if en %}Finished{% else %}Terminada{% endif %}</span>
+              {% else if rec.detenidos > 0 || !rec.omitidos.is_empty() %}
+                <span class="estado estado-aviso">{% if en %}Paused{% else %}Detenida{% endif %}</span>
+              {% else %}
+                <span class="estado">{% if en %}Running{% else %}En curso{% endif %}</span>
+              {% endif %}
+            </div>
+
+            <progress class="reconstruccion-progreso" value="{{ rec.progreso_actual }}" max="{{ rec.progreso_total }}"></progress>
+
+            <p class="resumen-detalle">
+              {% if en %}
+                Batches {{ rec.lotes_leidos }}/{{ rec.lotes_totales }} · Targets {{ rec.objetivos_armados }}/{{ rec.objetivos_totales }} · Tokens {{ rec.tokens_usados }} / {{ rec.presupuesto_tokens }}
+              {% else %}
+                Lotes {{ rec.lotes_leidos }}/{{ rec.lotes_totales }} · Objetivos {{ rec.objetivos_armados }}/{{ rec.objetivos_totales }} · Tokens {{ rec.tokens_usados }} / {{ rec.presupuesto_tokens }}
+              {% endif %}
+            </p>
+
+            {% if rec.detenidos > 0 %}
+              <div class="perfil-pie">
+                <span class="resumen-detalle">
+                  {% if en %}
+                    {{ rec.detenidos }} paused jobs blocking progress
+                  {% else %}
+                    {{ rec.detenidos }} trabajos detenidos en error
+                  {% endif %}
+                </span>
+                <form method="post" action="/escriba/reintentar">
+                  <input type="hidden" name="objetivo" value="todos">
+                  <input type="hidden" name="proyecto" value="{{ rec.slug }}">
+                  <button type="submit" class="btn-secundario">{% if en %}Retry paused{% else %}Reintentar detenidos{% endif %}</button>
+                </form>
+              </div>
+            {% endif %}
+
+            {% if !rec.omitidos.is_empty() %}
+              <div class="reconstruccion-omitidos">
+                <span class="resumen-detalle">{% if en %}Skipped (click to retry):{% else %}Omitidos (clic para reintentar):{% endif %}</span>
+                <div class="perfil-acciones">
+                  {% for item in rec.omitidos %}
+                    <form method="post" action="/escriba/reintentar">
+                      <input type="hidden" name="objetivo" value="{{ item }}">
+                      <input type="hidden" name="proyecto" value="{{ rec.slug }}">
+                      <button type="submit" class="btn-secundario btn-compacto">{{ item }}</button>
+                    </form>
+                  {% endfor %}
+                </div>
+              </div>
+            {% endif %}
+          </article>
+        {% endfor %}
+      </div>
+    </section>
+  {% endif %}
+
   <section aria-labelledby="errores-titulo">
     <div class="trabajos-error-cabecera">
       <h2 id="errores-titulo">{% if en %}Failed jobs{% else %}Trabajos con error{% endif %}</h2>

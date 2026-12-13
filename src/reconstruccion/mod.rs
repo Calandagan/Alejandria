@@ -568,12 +568,29 @@ fn asegurar_todos(indice: &Indice, tipo: TipoTrabajo, slug: &str, objetivos: &[&
     Ok(encolados)
 }
 
-/// Una línea con el avance de la reconstrucción aprobada, o `None` si no hay una. El armado
-/// cuenta los objetivos encolados hasta ahora: los de cada fase se conocen al llegar a ella. Si
-/// hay lotes u objetivos omitidos, los nombra y dice cómo reintentarlos. Si el plan sigue sin
-/// terminar y hay trabajos detenidos en error por otra causa que la validación o el presupuesto,
-/// dice cuántos son y cómo reintentarlos.
-pub fn progreso(indice: &Indice, datos: &Path, slug: &str) -> Result<Option<String>> {
+/// Resumen estructurado del avance de una reconstrucción aprobada para la interfaz web y CLI.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EstadoReconstruccion {
+    pub slug: String,
+    pub terminada: bool,
+    pub lotes_leidos: usize,
+    pub lotes_totales: usize,
+    pub objetivos_armados: usize,
+    pub objetivos_totales: usize,
+    pub tokens_usados: u64,
+    pub presupuesto_tokens: u64,
+    pub lotes_omitidos: Vec<String>,
+    pub objetivos_omitidos: Vec<String>,
+    pub omitidos: Vec<String>,
+    pub detenidos: usize,
+}
+
+/// Estado estructurado de la reconstrucción aprobada de un proyecto, o `None` si no hay ninguna.
+pub fn estado_estructurado(
+    indice: &Indice,
+    datos: &Path,
+    slug: &str,
+) -> Result<Option<EstadoReconstruccion>> {
     let Some(plan) = cargar_plan(datos, slug)? else {
         return Ok(None);
     };
@@ -581,11 +598,13 @@ pub fn progreso(indice: &Indice, datos: &Path, slug: &str) -> Result<Option<Stri
         return Ok(None);
     };
     let omitidos_lectura = omitidos(indice, TipoTrabajo::ReconstruirLectura, slug)?;
-    let lotes_omitidos: Vec<&str> = plan
+    let lotes_omitidos: Vec<String> = plan
         .lotes
         .iter()
-        .map(|lote| lote.id.as_str())
-        .filter(|lote| omitidos_lectura.contains(*lote) && !ruta_hechos(datos, slug, lote).is_file())
+        .map(|lote| lote.id.clone())
+        .filter(|lote| {
+            omitidos_lectura.contains(lote.as_str()) && !ruta_hechos(datos, slug, lote).is_file()
+        })
         .collect();
     let mut objetivos_omitidos = Vec::new();
     for objetivo in omitidos(indice, TipoTrabajo::ReconstruirArmado, slug)? {
@@ -594,19 +613,12 @@ pub fn progreso(indice: &Indice, datos: &Path, slug: &str) -> Result<Option<Stri
         }
     }
     objetivos_omitidos.sort();
-    let objetivos_omitidos: Vec<&str> = objetivos_omitidos.iter().map(String::as_str).collect();
-    let cantidad_omitidos = lotes_omitidos.len() + objetivos_omitidos.len();
-    let detalle = (cantidad_omitidos > 0).then(|| detalle_omitidos(&lotes_omitidos, &objetivos_omitidos));
+    let omitidos: Vec<String> = lotes_omitidos
+        .iter()
+        .chain(objetivos_omitidos.iter())
+        .cloned()
+        .collect();
 
-    if plan.terminado.is_some() {
-        return Ok(Some(match detalle {
-            None => format!("Reconstrucción {slug}: terminada"),
-            Some(detalle) => format!(
-                "Reconstrucción {slug}: terminada, con {cantidad_omitidos} {}: {detalle}. {COMO_REINTENTAR}",
-                plural(cantidad_omitidos, "omitido", "omitidos"),
-            ),
-        }));
-    }
     let leidos = plan
         .lotes
         .iter()
@@ -620,22 +632,72 @@ pub fn progreso(indice: &Indice, datos: &Path, slug: &str) -> Result<Option<Stri
         }
     }
     let uso = indice.uso_reconstruccion(slug, aprobado)?;
+    let terminada = plan.terminado.is_some();
+    let detenidos = if terminada {
+        0
+    } else {
+        indice.trabajos_de_reconstruccion_detenidos(slug, FALLO_VALIDACION, PRESUPUESTO_AGOTADO)?
+    };
+
+    Ok(Some(EstadoReconstruccion {
+        slug: slug.to_owned(),
+        terminada,
+        lotes_leidos: leidos,
+        lotes_totales: plan.lotes.len(),
+        objetivos_armados: armados,
+        objetivos_totales: objetivos.len(),
+        tokens_usados: uso.tokens_entrada.saturating_add(uso.tokens_salida),
+        presupuesto_tokens: tokens,
+        lotes_omitidos,
+        objetivos_omitidos,
+        omitidos,
+        detenidos,
+    }))
+}
+
+/// Una línea con el avance de la reconstrucción aprobada, o `None` si no hay una. El armado
+/// cuenta los objetivos encolados hasta ahora: los de cada fase se conocen al llegar a ella. Si
+/// hay lotes u objetivos omitidos, los nombra y dice cómo reintentarlos. Si el plan sigue sin
+/// terminar y hay trabajos detenidos en error por otra causa que la validación o el presupuesto,
+/// dice cuántos son y cómo reintentarlos.
+pub fn progreso(indice: &Indice, datos: &Path, slug: &str) -> Result<Option<String>> {
+    let Some(estado) = estado_estructurado(indice, datos, slug)? else {
+        return Ok(None);
+    };
+    let lotes_omitidos: Vec<&str> = estado.lotes_omitidos.iter().map(String::as_str).collect();
+    let objetivos_omitidos: Vec<&str> =
+        estado.objetivos_omitidos.iter().map(String::as_str).collect();
+    let cantidad_omitidos = estado.omitidos.len();
+    let detalle = (cantidad_omitidos > 0)
+        .then(|| detalle_omitidos(&lotes_omitidos, &objetivos_omitidos));
+
+    if estado.terminada {
+        return Ok(Some(match detalle {
+            None => format!("Reconstrucción {slug}: terminada"),
+            Some(detalle) => format!(
+                "Reconstrucción {slug}: terminada, con {cantidad_omitidos} {}: {detalle}. {COMO_REINTENTAR}",
+                plural(cantidad_omitidos, "omitido", "omitidos"),
+            ),
+        }));
+    }
     let mut linea = format!(
-        "Reconstrucción {slug}: lectura {leidos}/{} lotes, armado {armados}/{} objetivos, tokens {} de {tokens}",
-        plan.lotes.len(),
-        objetivos.len(),
-        uso.tokens_entrada.saturating_add(uso.tokens_salida),
+        "Reconstrucción {slug}: lectura {}/{} lotes, armado {}/{} objetivos, tokens {} de {}",
+        estado.lotes_leidos,
+        estado.lotes_totales,
+        estado.objetivos_armados,
+        estado.objetivos_totales,
+        estado.tokens_usados,
+        estado.presupuesto_tokens,
     );
     if let Some(detalle) = detalle {
         let _ = write!(linea, "; omitidos: {detalle}. {COMO_REINTENTAR}");
     }
-    let detenidos =
-        indice.trabajos_de_reconstruccion_detenidos(slug, FALLO_VALIDACION, PRESUPUESTO_AGOTADO)?;
-    if detenidos > 0 {
+    if estado.detenidos > 0 {
         let _ = write!(
             linea,
-            "; detenida por {detenidos} {} en error: {REINTENTAR_TODOS}",
-            plural(detenidos, "trabajo", "trabajos"),
+            "; detenida por {} {} en error: {REINTENTAR_TODOS}",
+            estado.detenidos,
+            plural(estado.detenidos, "trabajo", "trabajos"),
         );
     }
     Ok(Some(linea))
