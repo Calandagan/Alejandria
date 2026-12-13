@@ -2011,3 +2011,31 @@ fn donde_quedamos_con_ideas_y_componentes_sigue_dentro_del_tope() {
     assert!(componentes.chars().count() <= 480, "{componentes}");
     assert!(componentes.contains(", … (leer COMP:atlas:<c>)"), "{componentes}");
 }
+
+#[test]
+fn registrar_acta_normaliza_sesion_vacia_a_none() {
+    let (temporal, estado) = entorno(None);
+    let carpeta = temporal.path().join("proyecto").to_string_lossy().replace('\\', "/");
+
+    registrar_acta(
+        &estado,
+        "codex-cli",
+        ParamsActa {
+            proyecto: PROYECTO.into(),
+            modelo: "gpt-5".into(),
+            carpeta,
+            que_hice: "Trabajo de prueba".into(),
+            por_que: "Verificar sesión vacía".into(),
+            verificacion: String::new(),
+            pendiente: String::new(),
+            archivos: None,
+            ideas: None,
+            sesion: Some("   ".into()),
+        },
+    )
+    .unwrap();
+
+    let actas = estado.biblioteca.listar_actas(PROYECTO).unwrap();
+    assert_eq!(actas.len(), 1);
+    assert_eq!(actas[0].sesion, None);
+}

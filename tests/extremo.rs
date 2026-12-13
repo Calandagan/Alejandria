@@ -716,7 +716,7 @@ fn servir_borra_las_subcarpetas_de_llamada_huerfanas_al_arrancar() {
         .spawn()
         .unwrap();
     let limite = Instant::now() + Duration::from_secs(8);
-    while huerfana.exists() && Instant::now() < limite {
+    while (huerfana.exists() || otra_huerfana.exists()) && Instant::now() < limite {
         if let Some(estado) = proceso.try_wait().unwrap() {
             panic!("servir terminó antes de borrar las huérfanas: {estado}");
         }

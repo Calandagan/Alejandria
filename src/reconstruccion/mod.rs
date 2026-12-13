@@ -493,7 +493,7 @@ pub fn aprobar(
     plan.aprobado_tokens = Some(tokens);
     plan.aprobado.get_or_insert(ahora);
     guardar_plan(datos, &plan)?;
-    let reabiertos = indice.reabrir_con_error(PRESUPUESTO_AGOTADO)?;
+    let reabiertos = indice.reabrir_con_error(&proyecto.slug, PRESUPUESTO_AGOTADO)?;
     Ok(reabiertos + avanzar(indice, proyecto, datos)?)
 }
 

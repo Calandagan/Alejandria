@@ -61,7 +61,8 @@ static REGLAS: LazyLock<Reglas> = LazyLock::new(|| Reglas {
             concat!(
                 r"\b(?:sk-[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9_]{20,}",
                 r"|github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[A-Za-z0-9_-]{35}",
-                r"|glpat-[A-Za-z0-9_-]{16,}|(?:sk_(?:live|test)_|rk_live_|hf_|npm_)[A-Za-z0-9]{16,}",
+                r"|glpat-[A-Za-z0-9_-]{16,}|(?:sk_(?:live|test)_|rk_live_|whsec_|hf_|npm_)[A-Za-z0-9]{16,}",
+                r"|ya29\.[A-Za-z0-9._-]{20,}|SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{20,}",
                 r"|[MNO][A-Za-z0-9_-]{22,27}\.[A-Za-z0-9_-]{6,7}\.[A-Za-z0-9_-]{27,})",
             ),
         ),
@@ -79,11 +80,11 @@ static REGLAS: LazyLock<Reglas> = LazyLock::new(|| Reglas {
     contrasena: Regex::new(concat!(
         r"(?i)\b(?:contrase[ñn]a[ \t]+es[ \t]*:|",
         r"(?:(?:(?:[a-z0-9]+[_-]+)*(?:",
-        r"password|passwd|pwd|pass|(?:client[_-]?)?secret|(?:api|access|private|secret)[_-]?key|credentials?|token",
+        r"password|passphrase|passwd|pwd|pass|(?:client[_-]?)?secret|(?:api|access|private|secret|signing|master|encryption|auth)[_-]?key|credentials?|token",
         r"|contrase[ñn]a|clave[_-]+(?:secreta|privada|api)",
         // La transición de minúscula a mayúscula marca el inicio de la clave en camelCase.
-        r"|(?-i:[A-Za-z0-9]*[a-z](?:Password|Passwd|Pwd|(?:Client)?Secret|",
-        r"(?:Api|Access|Private|Secret)Key|Credentials?|Token|Contrase[ñn]a))",
+        r"|(?-i:[A-Za-z0-9]*[a-z](?:Password|Passphrase|Passwd|Pwd|(?:Client)?Secret|",
+        r"(?:Api|Access|Private|Secret|Signing|Master|Encryption|Auth)Key|Credentials?|Token|Contrase[ñn]a))",
         r")|(?:[a-z0-9]+[_-]+)+key)(?:[_-]+[a-z0-9]+)*|clave[ \t]+(?:secreta|privada|de[ \t]+api)",
         r#")\b["']?[ \t]*[:=])[ \t]*"#,
         r#"(?P<valor>"(?:[^"\\\r\n]|\\[^\r\n])*"|'(?:[^'\\\r\n]|\\[^\r\n])*'|[^\s"',;<>})\]]+)"#,
@@ -95,11 +96,11 @@ static REGLAS: LazyLock<Reglas> = LazyLock::new(|| Reglas {
     ))
     .expect("regex de contraseña en español válida"),
     autorizacion: Regex::new(concat!(
-        r"\b(?:(?i:bearer)[ \t]+(?P<bearer>[A-Za-z0-9._~+/-]+=*)",
-        r"|(?i:authorization[ \t]*:[ \t]*basic)[ \t]+(?P<basic>[A-Za-z0-9+/]+={0,2}))",
+        r#"(?:\b(?i:bearer)[ \t]+(?P<bearer>[A-Za-z0-9._~+/-]+=*)"#,
+        r#"|(?i:\bauthorization["']?[ \t]*:[ \t]*["']?basic)[ \t]+(?P<basic>[A-Za-z0-9+/]+={0,2}))"#,
     ))
     .expect("regex de autorización válida"),
-    inicio_llave_privada: Regex::new(r"-----BEGIN ((?:[A-Z0-9]+ )*PRIVATE KEY)-----")
+    inicio_llave_privada: Regex::new(r"-----BEGIN ((?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?)-----")
         .expect("regex de llave privada válida"),
 });
 
@@ -161,7 +162,9 @@ impl Filtro {
                 let comillas = usize::from(valor.as_str().starts_with(['"', '\'']));
                 let inicio = valor.start() + comillas;
                 let fin = valor.end().saturating_sub(comillas);
-                if marca_de_secreto(&texto[inicio..]).is_some_and(|marca| marca.len() == fin - inicio) {
+                if let Some(marca) = marca_de_secreto(&texto[inicio..])
+                    && (marca.len() == fin - inicio || (comillas == 0 && valor.as_str() == "[secreto"))
+                {
                     return None;
                 }
                 (inicio < fin).then_some(Coincidencia {
@@ -279,16 +282,66 @@ impl Exclusiones {
 
 fn ruta_normalizada(ruta: &str) -> String {
     let normalizada = ruta.replace('\\', "/").to_lowercase();
-    let prefijada = normalizada
+    let sin_prefijo = match normalizada
         .strip_prefix("//?/")
-        .or_else(|| normalizada.strip_prefix("/?/"));
-    match prefijada {
+        .or_else(|| normalizada.strip_prefix("/?/"))
+    {
         Some(resto) => match resto.strip_prefix("unc/") {
             Some(unc) => format!("//{unc}"),
             None => resto.to_owned(),
         },
         None => normalizada,
+    };
+    colapsar_ruta_lexica(&sin_prefijo)
+}
+
+/// Colapsa `.`, `..` y barras repetidas sin perder la raíz (`//` UNC, `/` POSIX o unidad `c:`)
+/// ni comodines de glob (`**`, `*`, `?`, `[`).
+fn colapsar_ruta_lexica(ruta: &str) -> String {
+    let (prefijo, resto) = if let Some(unc) = ruta.strip_prefix("//") {
+        ("//", unc)
+    } else if let Some(absoluta) = ruta.strip_prefix('/') {
+        ("/", absoluta)
+    } else {
+        ("", ruta)
+    };
+
+    let mut partes: Vec<&str> = Vec::new();
+    for parte in resto.split('/') {
+        match parte {
+            "" | "." => {}
+            ".." => {
+                let puede_subir = partes.last().is_some_and(|anterior| {
+                    *anterior != ".."
+                        && !anterior.contains(['*', '?', '['])
+                        && !(prefijo.is_empty() && partes.len() == 1 && es_unidad_windows(anterior))
+                });
+                if puede_subir {
+                    partes.pop();
+                } else if prefijo.is_empty()
+                    && !partes.first().is_some_and(|primera| es_unidad_windows(primera))
+                {
+                    partes.push("..");
+                }
+            }
+            otra => partes.push(otra),
+        }
     }
+
+    if partes.is_empty() {
+        return prefijo.to_owned();
+    }
+    let cuerpo = partes.join("/");
+    if prefijo.is_empty() {
+        cuerpo
+    } else {
+        format!("{prefijo}{cuerpo}")
+    }
+}
+
+fn es_unidad_windows(segmento: &str) -> bool {
+    let bytes = segmento.as_bytes();
+    bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
 }
 
 pub fn recortar(texto: &str, max: usize) -> String {

@@ -1,9 +1,10 @@
 use std::env;
 use std::fs;
-use std::io::{self, IsTerminal};
+use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result, bail};
 use chrono::{Local, Utc};
@@ -21,6 +22,7 @@ use alejandria::config::Config;
 use alejandria::escriba::proveedor::{Proveedor, ProveedorComando, Respuesta};
 use alejandria::proyectos::cargar_proyectos;
 use alejandria::reconstruccion;
+use alejandria::secretos::Filtro;
 
 #[derive(Parser)]
 #[command(name = "alejandria", about = "Biblioteca local de documentación de proyectos")]
@@ -41,12 +43,15 @@ enum Comando {
     Ficha { slug: String },
     /// Muestra la cola de trabajo y el uso del día.
     Estado,
-    /// Reabre trabajos en error por id de acta, o todos con `--todos`.
+    /// Reabre trabajos en error por id de acta/objetivo, o todos con `--todos`.
     Reintentar {
         #[arg(value_name = "ID")]
         id: Option<String>,
         #[arg(long, conflicts_with = "id")]
         todos: bool,
+        /// Limita los trabajos reabiertos a un proyecto concreto.
+        #[arg(long, value_name = "SLUG")]
+        proyecto: Option<String>,
     },
     /// Reconstruye la historia de un proyecto: estima el costo, aprueba un presupuesto o muestra el progreso.
     Reconstruir {
@@ -77,7 +82,7 @@ impl Proveedor for ProveedorNoConfigurado {
 
 fn main() -> Result<ExitCode> {
     let cli = Cli::parse();
-    if matches!(&cli.comando, Comando::Reintentar { id: None, todos: false }) {
+    if matches!(&cli.comando, Comando::Reintentar { id: None, todos: false, .. }) {
         eprintln!("Indica el id de un acta o usa --todos.");
         return Ok(ExitCode::FAILURE);
     }
@@ -137,10 +142,13 @@ async fn ejecutar(cli: Cli, config: &Config, raiz: &Path, hogar: &Path) -> Resul
             let app = armar_app(config, raiz, hogar)?;
             mostrar_estado(&app, config.escriba.is_some())
         }
-        Comando::Reintentar { id, todos } => {
+        Comando::Reintentar { id, todos, proyecto } => {
             let app = armar_app(config, raiz, hogar)?;
             let objetivo = if todos { None } else { id.as_deref() };
-            let cantidad = app.estado.indice.reintentar_trabajos(objetivo)?;
+            let cantidad = app
+                .estado
+                .indice
+                .reintentar_trabajos_de(objetivo, proyecto.as_deref())?;
             println!("Se reprogramaron {cantidad} trabajos en error.");
             Ok(())
         }
@@ -235,22 +243,60 @@ async fn servir(config: &Config, app: App, token: Option<String>) -> Result<()> 
         Ok(_) => {}
         Err(error) => tracing::error!("Falló el avance inicial de las reconstrucciones: {error:#}"),
     }
-    iniciar_barrido_periodico(Arc::clone(&app.escriba));
+    let (detener_tx, detener_rx) = tokio::sync::watch::channel(false);
+    let detener_escriba = Arc::new(AtomicBool::new(false));
+    let barrido = iniciar_barrido_periodico(Arc::clone(&app.escriba), detener_rx.clone());
 
-    if config.escriba.is_some() {
-        Arc::clone(&app.escriba).correr();
+    let hilos_escriba = if config.escriba.is_some() {
+        Arc::clone(&app.escriba).correr_hasta(Arc::clone(&detener_escriba))
     } else {
         tracing::warn!(
             "El escriba no está configurado; las actas quedarán pendientes de procesar"
         );
-    }
+        Vec::new()
+    };
 
     let vigilante = Arc::clone(&app.vigilante);
-    tokio::spawn(async move { vigilante.correr().await });
+    let tarea_vigilante = tokio::spawn(async move { vigilante.correr_hasta(detener_rx).await });
 
     tracing::info!(%direccion, "Alejandría está escuchando");
-    axum::serve(listener, app::router(app.estado, token, direccion.port())).await?;
+    let resultado = axum::serve(listener, app::router(app.estado, token, direccion.port()))
+        .with_graceful_shutdown(esperar_senal_parada())
+        .await;
+
+    tracing::info!("Deteniendo Alejandría limpiamente…");
+    let _ = detener_tx.send(true);
+    detener_escriba.store(true, Ordering::Relaxed);
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), tarea_vigilante).await;
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), barrido).await;
+    let _ = tokio::task::spawn_blocking(move || {
+        for hilo in hilos_escriba {
+            let _ = hilo.join();
+        }
+    })
+    .await;
+    resultado?;
     Ok(())
+}
+
+async fn esperar_senal_parada() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminar = async {
+        if let Ok(mut sig) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            sig.recv().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminar = std::future::pending::<()>();
+    tokio::select! {
+        () = ctrl_c => {},
+        () = terminar => {},
+    }
 }
 
 fn mostrar_estado(app: &App, escriba_configurado: bool) -> Result<()> {
@@ -280,32 +326,43 @@ fn mostrar_estado(app: &App, escriba_configurado: bool) -> Result<()> {
     Ok(())
 }
 
-fn iniciar_barrido_periodico(escriba: Arc<alejandria::escriba::Escriba>) {
+fn iniciar_barrido_periodico(
+    escriba: Arc<alejandria::escriba::Escriba>,
+    mut detener: tokio::sync::watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut intervalo = tokio::time::interval(std::time::Duration::from_secs(10 * 60));
         intervalo.tick().await;
         loop {
-            intervalo.tick().await;
-            let actas = Arc::clone(&escriba);
-            match tokio::task::spawn_blocking(move || actas.barrer_actas_huerfanas()).await {
-                Ok(Ok(encoladas)) if encoladas > 0 => {
-                    tracing::info!(encoladas, "Se encolaron actas sin trabajo vivo en el barrido periódico");
+            tokio::select! {
+                _ = detener.changed() => {
+                    if *detener.borrow() {
+                        break;
+                    }
                 }
-                Ok(Ok(_)) => {}
-                Ok(Err(error)) => tracing::error!("Falló el barrido periódico de actas: {error:#}"),
-                Err(error) => tracing::error!("Falló el hilo del barrido de actas: {error}"),
-            }
-            let reconstrucciones = Arc::clone(&escriba);
-            match tokio::task::spawn_blocking(move || reconstrucciones.avanzar_reconstrucciones()).await {
-                Ok(Ok(encolados)) if encolados > 0 => {
-                    tracing::info!(encolados, "Se encolaron trabajos de reconstrucción en el barrido periódico");
+                _ = intervalo.tick() => {
+                    let actas = Arc::clone(&escriba);
+                    match tokio::task::spawn_blocking(move || actas.barrer_actas_huerfanas()).await {
+                        Ok(Ok(encoladas)) if encoladas > 0 => {
+                            tracing::info!(encoladas, "Se encolaron actas sin trabajo vivo en el barrido periódico");
+                        }
+                        Ok(Ok(_)) => {}
+                        Ok(Err(error)) => tracing::error!("Falló el barrido periódico de actas: {error:#}"),
+                        Err(error) => tracing::error!("Falló el hilo del barrido de actas: {error}"),
+                    }
+                    let reconstrucciones = Arc::clone(&escriba);
+                    match tokio::task::spawn_blocking(move || reconstrucciones.avanzar_reconstrucciones()).await {
+                        Ok(Ok(encolados)) if encolados > 0 => {
+                            tracing::info!(encolados, "Se encolaron trabajos de reconstrucción en el barrido periódico");
+                        }
+                        Ok(Ok(_)) => {}
+                        Ok(Err(error)) => tracing::error!("Falló el avance periódico de las reconstrucciones: {error:#}"),
+                        Err(error) => tracing::error!("Falló el hilo del avance de las reconstrucciones: {error}"),
+                    }
                 }
-                Ok(Ok(_)) => {}
-                Ok(Err(error)) => tracing::error!("Falló el avance periódico de las reconstrucciones: {error:#}"),
-                Err(error) => tracing::error!("Falló el hilo del avance de las reconstrucciones: {error}"),
             }
         }
-    });
+    })
 }
 
 fn token_configurado(config: &Config) -> Result<Option<String>> {
@@ -317,9 +374,9 @@ fn token_configurado(config: &Config) -> Result<Option<String>> {
         Ok(_) => bail!("La variable de entorno del token está vacía."),
         Err(env::VarError::NotPresent) => {
             tracing::warn!(
-                "La variable de entorno {nombre} no está definida; el servidor corre sin token."
+                "La variable de entorno {nombre} no está definida; el servidor no arrancará sin token."
             );
-            Ok(None)
+            bail!("La variable de entorno {nombre} no está definida; define el token o quita `token_env` de alejandria.toml.")
         }
         Err(error) => Err(error).with_context(|| format!("leer la variable de entorno {nombre}")),
     }
@@ -335,10 +392,10 @@ fn validar_direccion(direccion: &str, token: Option<&str>) -> Result<()> {
     let _puerto = puerto
         .parse::<u16>()
         .context("el puerto del servidor debe estar entre 0 y 65535")?;
-    let host_local = host == "127.0.0.1" || host == "localhost";
+    let host_local = host == "127.0.0.1" || host == "localhost" || host == "[::1]";
     if !host_local {
         bail!(
-            "El servidor solo puede escuchar en 127.0.0.1 o localhost sin un token, para evitar exponer la biblioteca a la red."
+            "El servidor solo puede escuchar en 127.0.0.1, localhost o [::1] sin un token, para evitar exponer la biblioteca a la red."
         );
     }
     Ok(())
@@ -379,13 +436,67 @@ fn crear_carpeta_registros(carpeta: &Path) -> Result<()> {
         .with_context(|| format!("crear la carpeta de registros {}", carpeta.display()))
 }
 
+struct MakeEscritorFiltrado<M>(M);
+
+struct EscritorFiltrado<W: Write> {
+    interno: W,
+    bufer: Vec<u8>,
+}
+
+impl<W: Write> EscritorFiltrado<W> {
+    fn volcar(&mut self) -> io::Result<()> {
+        if self.bufer.is_empty() {
+            return Ok(());
+        }
+        let texto = String::from_utf8_lossy(&self.bufer);
+        let filtrado = Filtro::nuevo().filtrar(&texto).texto;
+        self.bufer.clear();
+        self.interno.write_all(filtrado.as_bytes())
+    }
+}
+
+impl<W: Write> Write for EscritorFiltrado<W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.bufer.extend_from_slice(bytes);
+        if self.bufer.ends_with(b"\n") {
+            self.volcar()?;
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.volcar()?;
+        self.interno.flush()
+    }
+}
+
+impl<W: Write> Drop for EscritorFiltrado<W> {
+    fn drop(&mut self) {
+        let _ = self.volcar();
+    }
+}
+
+impl<'a, M> MakeWriter<'a> for MakeEscritorFiltrado<M>
+where
+    M: MakeWriter<'a>,
+{
+    type Writer = EscritorFiltrado<M::Writer>;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        EscritorFiltrado {
+            interno: self.0.make_writer(),
+            bufer: Vec::new(),
+        }
+    }
+}
+
 fn capa_registro<S, W>(escritor: W, ansi: bool) -> impl Layer<S>
 where
     S: Subscriber + for<'a> LookupSpan<'a>,
     W: for<'a> MakeWriter<'a> + 'static,
 {
     tracing_subscriber::fmt::layer()
-        .with_writer(escritor)
+        .with_writer(MakeEscritorFiltrado(escritor))
         .with_ansi(ansi)
         .with_filter(filter_fn(|metadatos| {
             // rmcp puede registrar argumentos crudos antes de que el filtro de secretos los procese.
@@ -512,10 +623,17 @@ mod tests {
     #[test]
     fn reintentar_acepta_un_id_o_todos_pero_no_ambos() {
         let cli = Cli::try_parse_from(["alejandria", "reintentar", "A-1"]).unwrap();
-        assert!(matches!(cli.comando, Comando::Reintentar { id: Some(id), todos: false } if id == "A-1"));
+        assert!(matches!(cli.comando, Comando::Reintentar { id: Some(id), todos: false, proyecto: None } if id == "A-1"));
 
         let cli = Cli::try_parse_from(["alejandria", "reintentar", "--todos"]).unwrap();
-        assert!(matches!(cli.comando, Comando::Reintentar { id: None, todos: true }));
+        assert!(matches!(cli.comando, Comando::Reintentar { id: None, todos: true, proyecto: None }));
+
+        let cli = Cli::try_parse_from(["alejandria", "reintentar", "L0001", "--proyecto", "atlas"]).unwrap();
+        assert!(matches!(
+            cli.comando,
+            Comando::Reintentar { id: Some(id), todos: false, proyecto: Some(proyecto) }
+                if id == "L0001" && proyecto == "atlas"
+        ));
 
         assert!(Cli::try_parse_from(["alejandria", "reintentar", "A-1", "--todos"]).is_err());
     }
@@ -545,5 +663,50 @@ mod tests {
         let cli = Cli::try_parse_from(["alejandria", "reconstruir", "demo", "--estimar", "--rehacer"]).unwrap();
         assert!(matches!(cli.comando, Comando::Reconstruir { estimar: true, rehacer: true, .. }));
         assert!(Cli::try_parse_from(["alejandria", "reconstruir", "demo", "--rehacer"]).is_err());
+    }
+
+    #[test]
+    fn capa_registro_filtra_secretos_antes_de_escribir() {
+        let salida = RegistroEnMemoria::default();
+        let escritor = salida.clone();
+        let suscriptor = tracing_subscriber::registry()
+            .with(EnvFilter::new("info"))
+            .with(capa_registro(move || escritor.clone(), false));
+        let _activo = tracing::subscriber::set_default(suscriptor);
+
+        tracing::error!("fallo con Authorization: Bearer canarioLOG1234567890 y password=CANARIO_LOG");
+
+        let bytes = salida.0.lock().unwrap();
+        let texto = std::str::from_utf8(&bytes).unwrap();
+        assert!(!texto.contains("canarioLOG1234567890"), "{texto}");
+        assert!(!texto.contains("CANARIO_LOG"), "{texto}");
+        assert!(texto.contains("[secreto eliminado: bearer]"), "{texto}");
+        assert!(texto.contains("[secreto eliminado: contrasena]"), "{texto}");
+    }
+
+    #[test]
+    fn token_env_ausente_falla_cerrado_incluso_en_loopback() {
+        let variable = "ALEJANDRIA_TOKEN_LOOPBACK_AUSENTE_PRUEBA";
+        let config: Config = toml::from_str(&format!(
+            r#"
+            [servidor]
+            direccion = "127.0.0.1:8090"
+            token_env = "{variable}"
+            [rutas]
+            datos = "datos"
+            [vigilante]
+            intervalo_conversaciones_seg = 60
+            intervalo_documentos_min = 360
+            dias_codex = 3
+            [fuentes]
+            claude_code = "fuentes/claude"
+            codex = "fuentes/codex"
+            [exclusiones]
+            patrones = []
+            patrones_pruebas = []
+            "#
+        ))
+        .unwrap();
+        assert!(token_configurado(&config).is_err());
     }
 }

@@ -2929,3 +2929,212 @@ fn actualizar_componente_acepta_las_fuentes_del_propio_cambio() {
     assert!(pagina.fuentes.contains(&propia.to_owned()));
     assert!(entorno.escriba.indice.trabajos_con_error(Some(PROYECTO)).unwrap().is_empty());
 }
+
+#[test]
+fn diff_y_documentos_ficha_respetan_exclusiones_del_proyecto() {
+    let mut opciones = Opciones::nuevas();
+    opciones.git = true;
+    opciones.archivos_declarados = vec!["apps/panel-pc/a.py".into(), "privado/secreto.txt".into()];
+    opciones.archivos_git = vec!["apps/panel-pc/a.py".into(), "privado/secreto.txt".into()];
+    let mut entorno = entorno_con(opciones, |acta, _| {
+        vec![
+            Ok(respuesta_acta(acta)),
+            Ok(ficha_valida(&format!("doc:{}/visible.md", normalizar(&acta.ubicacion.carpeta)))),
+        ]
+    });
+    entorno.escriba.proyectos[0].exclusiones = vec!["privado/**".into()];
+    let privado = entorno.ubicacion.join("privado/secreto.txt");
+    fs::create_dir_all(privado.parent().unwrap()).unwrap();
+    fs::write(&privado, "CANARIO_DIFF_EXCLUIDO_PROYECTO\n").unwrap();
+    git(&entorno.ubicacion, &["add", "privado/secreto.txt"]);
+    git(&entorno.ubicacion, &["commit", "-m", "privado"]);
+    fs::write(&privado, "CANARIO_DIFF_EXCLUIDO_PROYECTO_MODIFICADO\n").unwrap();
+    fs::write(entorno.ubicacion.join("apps/panel-pc/a.py"), "cambio visible\n").unwrap();
+
+    entorno.escriba.procesar_acta(PROYECTO, &entorno.acta.id).unwrap();
+    let enviado_acta = &entorno.proveedor.recibido()[0];
+    assert!(enviado_acta.contains("cambio visible"), "{enviado_acta}");
+    assert!(!enviado_acta.contains("CANARIO_DIFF_EXCLUIDO_PROYECTO"), "{enviado_acta}");
+
+    // También en `documentos_ficha`: un archivo en `privado/**` indexado antes no entra en el prompt.
+    let ruta_privada = entorno.ubicacion.join("privado/doc.md");
+    let ruta_visible = entorno.ubicacion.join("visible.md");
+    entorno.escriba.indice.indexar(&DocIndexado {
+        id: format!("doc:{}", normalizar(&ruta_privada.to_string_lossy())),
+        proyecto: PROYECTO.into(),
+        tipo: TipoDoc::DocProyecto,
+        titulo: "Privado".into(),
+        cuerpo: "CANARIO_FICHA_EXCLUIDO_PROYECTO".into(),
+        ruta: "privado/doc.md".into(),
+        fecha: "2026-12-05T12:00:00Z".into(),
+        agente: None,
+    }).unwrap();
+    entorno.escriba.indice.indexar(&DocIndexado {
+        id: format!("doc:{}", normalizar(&ruta_visible.to_string_lossy())),
+        proyecto: PROYECTO.into(),
+        tipo: TipoDoc::DocProyecto,
+        titulo: "Visible".into(),
+        cuerpo: "Documento público del proyecto.".into(),
+        ruta: "visible.md".into(),
+        fecha: "2026-12-05T12:00:00Z".into(),
+        agente: None,
+    }).unwrap();
+    entorno.escriba.proyectos[0].documentos_ficha = vec!["privado/doc.md".into(), "visible.md".into()];
+
+    entorno.escriba.generar_ficha(PROYECTO).unwrap();
+    let enviado_ficha = &entorno.proveedor.recibido()[1];
+    assert!(enviado_ficha.contains("Documento público del proyecto"), "{enviado_ficha}");
+    assert!(!enviado_ficha.contains("CANARIO_FICHA_EXCLUIDO_PROYECTO"), "{enviado_ficha}");
+}
+
+#[test]
+fn tope_diario_en_correccion_difiere_sin_gastar_intentos_ni_marcar_error() {
+    let entorno = entorno("", false, false, 15, |acta, _| {
+        vec![Ok(respuesta_citando(acta, "conv:codex:NOEXISTE#m1")), Ok(respuesta_acta(acta))]
+    });
+    entorno.escriba.indice.encolar(TipoTrabajo::ProcesarActa, PROYECTO, &entorno.acta.id).unwrap();
+
+    assert!(entorno.escriba.procesar_siguiente(Utc::now()).unwrap());
+
+    let conexion = rusqlite::Connection::open(&entorno.ruta_indice).unwrap();
+    let (estado, intentos): (String, i64) = conexion
+        .query_row(
+            "SELECT estado, intentos FROM trabajos WHERE objetivo = ?1",
+            [&entorno.acta.id],
+            |fila| Ok((fila.get(0)?, fila.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(estado, "pendiente");
+    assert_eq!(intentos, 0, "el tope diario no debe consumir intentos de fallo");
+    assert!(entorno.escriba.indice.trabajos_con_error(None).unwrap().is_empty());
+}
+
+#[test]
+fn acta_con_sesion_aun_no_copiada_espera_antes_de_procesar() {
+    let mut opciones = Opciones::nuevas();
+    opciones.sesion = Some("sesion-nueva".into());
+    let entorno = entorno_con(opciones, |acta, _| vec![Ok(respuesta_acta(acta))]);
+    entorno.escriba.indice.encolar(TipoTrabajo::ProcesarActa, PROYECTO, &entorno.acta.id).unwrap();
+    let ahora = Utc::now();
+
+    // Primer turno: la sesión aún no fue copiada por el vigilante, así que el escriba espera.
+    assert!(entorno.escriba.procesar_siguiente(ahora).unwrap());
+    assert!(entorno.proveedor.recibido().is_empty());
+    assert_eq!(entorno.escriba.indice.trabajos_pendientes().unwrap(), 1);
+
+    // El vigilante copia la sesión; en el siguiente turno ya se adjunta y se procesa.
+    let mut copia = Conversacion {
+        herramienta: "codex".into(),
+        sesion: "sesion-nueva".into(),
+        cwd: entorno.ubicacion.to_string_lossy().into_owned(),
+        rama: None,
+        modelo: None,
+        inicio: entorno.acta.fecha - Duracion::minutes(1),
+        fin: entorno.acta.fecha + Duracion::seconds(5),
+        mensajes: vec![Mensaje {
+            n: 1,
+            rol: Rol::Usuario,
+            fecha: entorno.acta.fecha,
+            texto: "Prueba de sesión recién copiada".into(),
+        }],
+        ediciones: Vec::new(),
+        pruebas: Vec::new(),
+        tokens: None,
+        reconocidos: Default::default(),
+        no_reconocidos: Default::default(),
+    };
+    copia.ediciones.push(Edicion { ruta: "apps/panel-pc/nuevo.py".into(), n_mensaje: 1 });
+    guardar_copia(&copia, PROYECTO, &Filtro::nuevo(), &entorno.dir_copias).unwrap();
+
+    assert!(entorno.escriba.procesar_siguiente(ahora + Duracion::minutes(2)).unwrap());
+    assert_eq!(entorno.proveedor.recibido().len(), 1);
+    assert!(entorno.proveedor.recibido()[0].contains("conv:codex:sesion-nueva#m1"));
+}
+
+#[test]
+fn actualizar_componente_ignora_cambios_reconstruidos_y_reencola_tras_error() {
+    let actualizada = Utc::now() - Duracion::hours(1);
+    let entorno = entorno("", false, false, 1000, |acta, _| vec![Ok(respuesta_acta(acta))]);
+    guardar_pagina_componente(&entorno, "motor", actualizada, &[]);
+    // Un cambio `Origen::Reconstruido` reciente no debe volver a disparar actualización.
+    let reconstruido = Cambio {
+        id: "C-reconstruido-reciente".into(),
+        acta_id: None,
+        proyecto: PROYECTO.into(),
+        fecha: actualizada + Duracion::minutes(5),
+        agente: Agente { herramienta: "codex".into(), modelo: None },
+        titulo: "Cambio reconstruido".into(),
+        componentes: vec!["motor".into()],
+        ubicacion: Ubicacion {
+            carpeta: "carpeta".into(),
+            rama: None,
+            commit: None,
+            integracion: EstadoIntegracion::EnRama,
+        },
+        archivos: Vec::new(),
+        commits: Vec::new(),
+        verificacion: Verificacion { estado: String::new(), pruebas: Vec::new() },
+        pendiente: String::new(),
+        origen: Origen::Reconstruido,
+        fuentes: vec![REFERENCIA_VIEJA.into()],
+        conversacion_no_identificada: false,
+        conversacion_pudo_quedar_incompleta: false,
+    };
+    entorno.biblioteca.guardar_cambio(&reconstruido, "Reconstruido [fuente: conv:codex:vieja#m1].", "prueba").unwrap();
+    correr_actualizacion(&entorno, "motor");
+    assert!(entorno.proveedor.recibido().is_empty(), "un cambio reconstruido no debe reenviarse");
+
+    // Un trabajo anterior en estado `error` no debe impedir que un acta nueva encole otra actualización.
+    let fallido = entorno.escriba.indice.encolar(TipoTrabajo::ActualizarComponente, PROYECTO, "motor").unwrap();
+    entorno.escriba.indice.tomar_trabajo(Utc::now()).unwrap().unwrap();
+    entorno.escriba.indice.fallar_trabajo(fallido, "fallo anterior", None).unwrap();
+    entorno.escriba.procesar_acta(PROYECTO, &entorno.acta.id).unwrap();
+    assert_eq!(entorno.escriba.indice.trabajos_pendientes().unwrap(), 1);
+}
+
+#[test]
+fn timeout_del_proveedor_no_es_error_de_disponibilidad() {
+    let _turno = turno_de_procesos();
+    let mut entorno = entorno("", false, false, 1000, |_, _| Vec::new());
+    entorno.escriba.proveedor = Arc::new(proveedor_de(
+        "powershell",
+        &["-NoProfile", "-Command", "Start-Sleep 30"],
+        entorno.temporal.path(),
+        1,
+    ));
+    entorno
+        .escriba
+        .indice
+        .encolar(TipoTrabajo::ProcesarActa, PROYECTO, &entorno.acta.id)
+        .unwrap();
+
+    assert!(entorno.escriba.procesar_siguiente(Utc::now()).unwrap());
+
+    let conexion = rusqlite::Connection::open(&entorno.ruta_indice).unwrap();
+    let (estado, intentos, esperas_disponibilidad): (String, i64, i64) = conexion
+        .query_row(
+            "SELECT estado, intentos, esperas_disponibilidad FROM trabajos WHERE objetivo = ?1",
+            [&entorno.acta.id],
+            |fila| Ok((fila.get(0)?, fila.get(1)?, fila.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(estado, "pendiente");
+    assert_eq!(intentos, 1, "un timeout debe consumir intento de fallo, no esperar disponibilidad");
+    assert_eq!(esperas_disponibilidad, 0);
+}
+
+#[test]
+fn borrar_llamadas_huerfanas_conserva_las_de_un_proceso_vivo() {
+    let temporal = TempDir::new().unwrap();
+    let viva = temporal.path().join(format!("llamada-{}-0", std::process::id()));
+    let muerta = temporal.path().join("llamada-7-0");
+    fs::create_dir_all(&viva).unwrap();
+    fs::create_dir_all(&muerta).unwrap();
+    let proveedor = proveedor_de("cmd", &[], temporal.path(), 5);
+
+    let borradas = proveedor.borrar_llamadas_huerfanas().unwrap();
+
+    assert_eq!(borradas, 1);
+    assert!(viva.is_dir(), "la carpeta de un proceso vivo no debe borrarse");
+    assert!(!muerta.exists(), "la carpeta de un proceso muerto debe borrarse");
+}

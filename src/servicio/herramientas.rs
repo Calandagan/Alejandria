@@ -797,7 +797,7 @@ pub fn registrar_acta(
         pendiente: parametros.pendiente,
         archivos_declarados,
         ideas: parametros.ideas.unwrap_or_default(),
-        sesion: parametros.sesion,
+        sesion: sin_vacio(parametros.sesion),
         ubicacion: Ubicacion {
             carpeta: proyectos::con_barras(&ubicacion_acta.ruta),
             rama: estado_git.as_ref().map(|estado_git| estado_git.rama.clone()),
@@ -1409,6 +1409,14 @@ fn nombre_corto_de_prueba(que: &str) -> String {
 /// la comilla inicial suelta (la de apertura del JSON, sin su pareja al cortarse el comando).
 /// Un `\r` solo se trata cuando forma parte de un `\r\n`, para no tocar rutas como `\root`.
 fn comando_sin_escape(que: &str) -> String {
+    let recortada = que.trim_start();
+    // Solo desescapa secuencias JSON (`\\`, `\"`, `\n`, `\r\n`) cuando el texto realmente viene
+    // escapado como JSON; si no, una ruta de Windows como `D:\app\npm.cmd` o `.\node_modules`
+    // se partiría en `\n`.
+    let parece_json = recortada.starts_with('"') || que.contains("\\\\") || que.contains("\\\"");
+    if !parece_json {
+        return recortada.to_owned();
+    }
     let caracteres: Vec<char> = que.chars().collect();
     let mut salida = String::with_capacity(que.len());
     let mut indice = 0;
@@ -2292,6 +2300,18 @@ mod pruebas_verificacion_legible {
         assert_eq!(
             nombre_corto_de_prueba(r"npm.cmd test; & D:\Ejemplo\servicio\.venv-build\S"),
             "npm test"
+        );
+    }
+
+    #[test]
+    fn el_nombre_corto_no_corrompe_rutas_windows_con_barra_n() {
+        assert_eq!(
+            nombre_corto_de_prueba(r"D:\app\npm.cmd test"),
+            "npm test"
+        );
+        assert_eq!(
+            nombre_corto_de_prueba(r"D:\proj\node_modules\.bin\vitest run"),
+            "vitest run"
         );
     }
 

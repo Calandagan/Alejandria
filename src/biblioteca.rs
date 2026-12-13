@@ -225,7 +225,7 @@ impl Biblioteca {
         let resultado = (|| -> Result<()> {
             ejecutar(self.comando_git()?.args(["rm", "--force", "--quiet", "--"]).arg(relativa))?;
             let mut commit = self.comando_git()?;
-            commit.args(["commit", "--author", autor, "-m", mensaje, "--"]);
+            commit.args(["commit", "--no-verify", "--author", autor, "-m", mensaje, "--"]);
             ejecutar(commit.arg(relativa))?;
             Ok(())
         })();
@@ -275,11 +275,11 @@ impl Biblioteca {
             escribir_atomico(&ruta, texto.as_bytes()).context("escribir el documento")?;
             // Un archivo nuevo debe figurar en el índice para el commit por ruta.
             if en_indice.is_empty() {
-                ejecutar(self.comando_git()?.args(["add", "--intent-to-add", "--"]).arg(relativa))?;
+                ejecutar(self.comando_git()?.args(["add", "--force", "--intent-to-add", "--"]).arg(relativa))?;
                 agregado = true;
             }
             let mut commit = self.comando_git()?;
-            commit.args(["commit", "--allow-empty", "--author", autor, "-m", mensaje, "--"]);
+            commit.args(["commit", "--no-verify", "--allow-empty", "--author", autor, "-m", mensaje, "--"]);
             ejecutar(commit.arg(relativa))?;
             Ok(())
         })();
@@ -597,6 +597,9 @@ fn git(raiz: &Path) -> Command {
         "-c", "user.email=alejandria@local",
         "-c", "commit.gpgsign=false",
         "-c", "core.autocrlf=false",
+        "-c", "core.hooksPath=",
+        "-c", "core.excludesFile=",
+        "-c", "gc.auto=0",
     ]);
     for variable in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY"] {
         cmd.env_remove(variable);

@@ -5,11 +5,12 @@ others) record what they did, and the next agent picks up the work without you h
 
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 ![Status: in development](https://img.shields.io/badge/status-in%20development-orange)
-![Milestone 1 of 3: done](https://img.shields.io/badge/milestone-1%20of%203%20done-brightgreen)
+![Milestone 2 of 3: in progress](https://img.shields.io/badge/milestone-2%20of%203%20in%20progress-blue)
 ![Rust](https://img.shields.io/badge/Rust-2024-black?logo=rust)
 
-> **Status:** early development. Milestone 1 (the pilot) is complete and in daily use by its author.
-> Milestones 2 and 3 are planned, and interfaces may still change. See [Roadmap](#roadmap).
+> **Status:** active development. Milestone 1 (the pilot) is complete and in daily use; most of Milestone 2
+> (history reconstruction, parallel scribe jobs, OpenCode and Antigravity readers) is implemented, with
+> stabilization and remaining Milestone 2 items in progress. Interfaces may still change. See [Roadmap](#roadmap).
 
 ---
 
@@ -113,23 +114,25 @@ The tool names are in Spanish (see [A note on language](#a-note-on-language)).
 | `proyectos` | Lists the registered projects with the first line of each card. |
 | `donde_quedamos(proyecto)` | "Where we left off". Returns the card, the components that have a page, the last changes (who, what, why, where, what was tested), pending items, ideas (from recent sessions, plus the latest half-finished ones) and warnings, under a fixed size budget. Entries that were rebuilt from history are marked `(reconstruido)`. Verification is shown as a one-line count summary, followed by at most ten short detail lines per entry (test file names only, with their source); further checks are summarized with the entry's path. |
 | `registrar_acta(...)` | Files a session record: `proyecto`, `modelo`, `carpeta`, `que_hice`, `por_que`, `verificacion`, `pendiente`, and optionally `archivos`, `ideas` and `sesion`. The record is secret-filtered and queued for the scribe. |
-| `buscar(consulta, ...)` | Keyword search over session records, change entries, cards, conversations and documents. |
+| `buscar(consulta, ...)` | Keyword search over session records, change entries, cards, ideas, decisions, component pages, conversations and documents. |
 | `leer(id_o_ruta, nivel)` | Reads an entry as a summary, in full, or with its sources. Takes ids such as `C-…`, `A-…`, `I-…` (idea), `D-…` (decision), `COMP:<slug>:<component>`, `FICHA:<slug>`, `conv:<tool>:<session>#m<n>` and `doc:<path>`. |
 | `historial_archivo(proyecto, ruta)` | The change history of one file of a project. |
 
 ### Main pieces
 
-- **Library.** A folder of Markdown files with TOML headers, versioned with its own git repository. Each project
-  has:
+- **Library.** A folder of Markdown files with TOML headers, versioned with its own git repository (session
+  records, change entries, cards, ideas, decisions, component pages and review markers; filtered copies of
+  conversations and `proyecto.toml` live alongside them in the library folder). Each project has:
   - a `proyecto.toml`;
-  - a card (`FICHA.md`);
-  - its session records (`A-…`);
-  - its change entries (`C-…`);
+  - a card (`FICHA.md`) and review state (`revision.toml`);
+  - its session records (`A-…`) and change entries (`C-…`);
+  - its ideas (`I-…`), decisions (`D-…`) and component pages (`componentes/`);
   - filtered copies of its conversations.
-- **Index.** A SQLite database with full-text search (FTS5). It also holds the scribe's job queue and its daily
-  token usage. It can always be rebuilt from the library.
+- **Index.** A SQLite database with full-text search (FTS5). It also holds the scribe's job queue, read markers
+  and daily token usage. The document/FTS5 index can be rebuilt from the library with `alejandria reindexar`.
 - **Watcher.**
-  - Reads Claude Code and Codex transcripts and assigns each one to a project by its working folder.
+  - Reads Claude Code, Codex, OpenCode and Antigravity transcripts and assigns each one to a project by its
+    working folder.
   - Extracts edits and test runs, keeping the exit code and the output tail.
   - Stores a secret-filtered copy of each conversation.
   - Re-reads project documents, honoring `.gitignore` in git locations.
@@ -230,7 +233,7 @@ spec-first process with independent review. Every step was reviewed before movin
    - **Live:** a check on the deployed server caught one more presentation defect.
 5. **Pilot.** The pilot described above was run on a real project.
 
-The result is one Rust binary with **337 automated tests**: unit, integration and end-to-end, including
+The result is one Rust binary with **530+ automated tests**: unit, integration and end-to-end, including
 secret-filter canaries.
 
 ## Roadmap
@@ -243,12 +246,12 @@ secret-filter canaries.
 - a minimal project card;
 - a basic web page.
 
-**Milestone 2. Rebuilding a project's history: planned.**
-- Reconstruct a full project history from its documents and past conversations, starting with a cost estimate.
-- Readers for **OpenCode** and **Antigravity**.
-- An explicit per-connection agent identifier. Several MCP clients currently identify themselves the same way.
-- Anchoring each session record to its exact point in the conversation.
-- Known issues from the milestone 1 review: reader gaps, scale, and small presentation details.
+**Milestone 2. Rebuilding a project's history: in progress.**
+- Reconstruct a full project history from its documents and past conversations, starting with a cost estimate (**implemented**, with parallel scribe jobs and `--rehacer`).
+- Readers for **OpenCode** and **Antigravity** (**implemented**, under active hardening against live format updates).
+- An explicit per-connection agent identifier (**pending**). Several MCP clients currently identify themselves the same way.
+- Anchoring each session record to its exact point in the conversation (**pending**).
+- Known issues from reviews: reader gaps, scale, and small presentation details (**in progress**).
 
 **Milestone 3. The rest: planned.**
 - Semantic search, only if the measurements show that keyword search is not enough.
@@ -335,11 +338,11 @@ powershell -ExecutionPolicy Bypass -File scripts\quitar-inicio.ps1
 | --- | --- |
 | `alejandria servir` | Starts the library, the HTTP server (MCP + web), the watcher and the scribe. |
 | `alejandria estado` | Shows the scribe's queue, errors, jobs waiting for the provider, and today's usage. |
-| `alejandria reintentar <id>` / `--todos` | Reopens failed scribe jobs. `<id>` is a session record id, a reconstruction objective (`L0003`, `componente:api`) or a job number. |
+| `alejandria reintentar <id> [--proyecto <slug>]` / `--todos` | Reopens failed scribe jobs (optionally scoped to one project). `<id>` is a session record id, a reconstruction objective (`L0003`, `componente:api`) or a job number. |
 | `alejandria ficha <slug>` | Regenerates a project's card. |
 | `alejandria reindexar` | Rebuilds the index from the library. |
 | `alejandria importar` | Copies every past conversation in the project locations (all Codex sessions, including compressed and archived ones), not only recent ones. |
-| `alejandria reconstruir <slug> --estimar` | Plans the reconstruction of a project's history and prints its estimated token cost. Nothing is sent to a model. |
+| `alejandria reconstruir <slug> --estimar [--rehacer]` | Plans the reconstruction of a project's history and prints its estimated token cost (`--rehacer` clears a finished reconstruction while keeping reviewed ideas/decisions/card and live component updates). Nothing is sent to a model. |
 | `alejandria reconstruir <slug> --aprobar <tokens>` | Approves the reconstruction with a token budget. |
 | `alejandria reconstruir <slug>` | Prints the progress of an approved reconstruction. |
 
@@ -385,8 +388,9 @@ same secret filter and exclusions as any other document.
 
 ### Running a reconstruction
 
-The reconstruction runs as scribe jobs, one at a time, so **`alejandria servir` must be running** for it to
-make progress. The `reconstruir` commands only plan, approve and report; they can run while the server is up.
+The reconstruction runs as scribe jobs (by default one at a time, or in parallel with `trabajos_simultaneos`), so
+**`alejandria servir` must be running** for it to make progress. The `reconstruir` commands only plan, approve
+and report; they can run while the server is up.
 
 1. Bring the library up to date. `alejandria importar` copies every past conversation of the project's
    locations, and `alejandria reindexar` rebuilds the index, documents and zip members included. A source that

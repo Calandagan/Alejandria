@@ -393,3 +393,55 @@ fn r6_solo_filtra_key_con_prefijo() {
         assert!(!filtrado.contains("canario"), "{filtrado}");
     }
 }
+
+#[test]
+fn el_filtro_es_idempotente_en_todos_los_canarios_y_frases_en_espanol() {
+    let filtro = Filtro::nuevo();
+    for &(canario, _) in CANARIOS {
+        let primera = filtro.filtrar(&format!("antes {canario} despues"));
+        let segunda = filtro.filtrar(&primera.texto);
+        assert_eq!(segunda.texto, primera.texto, "no fue idempotente para {canario}");
+        assert!(segunda.eliminados.is_empty(), "volvió a detectar en {canario}: {:?}", segunda.eliminados);
+    }
+}
+
+#[test]
+fn filtra_llave_pgp_basic_en_json_y_formatos_adicionales() {
+    let filtro = Filtro::nuevo();
+    let casos = [
+        (
+            "-----BEGIN PGP PRIVATE KEY BLOCK-----\nQ0FOQVJJTw==\n-----END PGP PRIVATE KEY BLOCK-----",
+            "llave_privada",
+        ),
+        (r#"{"Authorization": "Basic dXNlcjpwYXNzd29yZA=="}"#, "contrasena"),
+        ("whsec_CANARIOabcdefghij0123", "token_proveedor"),
+        ("ya29.CANARIOabcdefghijklmnopqrstuvwxyz", "token_proveedor"),
+        ("SG.CANARIOabcdefghij.abcdefghijklmnopqrstuvwxyz0123", "token_proveedor"),
+        ("signingKey=canario-firma-123", "contrasena"),
+        ("passphrase=canario-frase-123", "contrasena"),
+    ];
+    for (entrada, tipo) in casos {
+        let filtrado = filtro.filtrar(entrada);
+        assert!(
+            filtrado.texto.contains(&format!("[secreto eliminado: {tipo}]")),
+            "{entrada} -> {}",
+            filtrado.texto
+        );
+        assert!(!filtrado.texto.contains("CANARIO") && !filtrado.texto.contains("dXNlcj") && !filtrado.texto.contains("canario-"));
+        assert_eq!(filtro.filtrar(&filtrado.texto).texto, filtrado.texto, "idempotencia: {entrada}");
+    }
+}
+
+#[test]
+fn excluye_rutas_con_puntos_y_barras_repetidas() {
+    let patrones = ["F:/Orion/admin-output/**".to_owned(), "/srv/app/privado/**".to_owned()];
+    let exclusiones = Exclusiones::desde(&patrones, Path::new("C:/Users/X")).unwrap();
+    for ruta in [
+        "F:/Orion/docs/../admin-output/secreto.md",
+        "F:/Orion//admin-output///secreto.md",
+        "F:/Orion/./admin-output/secreto.md",
+        "/srv/app/docs/../privado/clave.txt",
+    ] {
+        assert!(exclusiones.excluida(Path::new(ruta)), "{ruta}");
+    }
+}

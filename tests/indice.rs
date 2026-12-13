@@ -777,3 +777,63 @@ fn tomar_trabajo_no_solapa_actualizar_componente_con_un_acta_ni_con_su_pagina() 
         acta_otra
     );
 }
+
+#[test]
+fn reabrir_con_error_y_reintentar_trabajos_aislan_proyectos() {
+    let (_dir, indice) = indice_temporal();
+    let alfa = indice.encolar(TipoTrabajo::ReconstruirLectura, "alfa", "L0001").unwrap();
+    let beta = indice.encolar(TipoTrabajo::ReconstruirLectura, "beta", "L0001").unwrap();
+    let ahora = Utc::now();
+    for _ in 0..2 {
+        let trabajo = indice.tomar_trabajo(ahora).unwrap().unwrap();
+        indice.fallar_trabajo(trabajo.id, "Se alcanzó el presupuesto aprobado de la reconstrucción.", None).unwrap();
+    }
+
+    assert_eq!(
+        indice
+            .reabrir_con_error("alfa", "Se alcanzó el presupuesto aprobado de la reconstrucción.")
+            .unwrap(),
+        1
+    );
+    assert_eq!(indice.trabajos_con_error(Some("alfa")).unwrap().len(), 0);
+    assert_eq!(indice.trabajos_con_error(Some("beta")).unwrap().len(), 1);
+    assert_eq!(indice.tomar_trabajo(ahora).unwrap().unwrap().id, alfa);
+
+    // `reintentar_trabajos_de` con filtro de proyecto no reabre el otro proyecto.
+    indice.fallar_trabajo(alfa, "fallo alfa", None).unwrap();
+    assert_eq!(indice.reintentar_trabajos_de(Some("L0001"), Some("beta")).unwrap(), 1);
+    assert_eq!(indice.trabajos_con_error(Some("alfa")).unwrap().len(), 1);
+    assert_eq!(indice.trabajos_con_error(Some("beta")).unwrap().len(), 0);
+    assert_eq!(indice.tomar_trabajo(ahora).unwrap().unwrap().id, beta);
+}
+
+#[test]
+fn chocan_evita_solapar_ficha_con_componentes_y_actualizaciones_con_ficha_o_linea() {
+    let (_dir, indice) = indice_temporal();
+    let ahora = Utc::now();
+    let comp = indice.encolar(TipoTrabajo::ReconstruirArmado, "demo", "componente:motor").unwrap();
+    let ficha = indice.encolar(TipoTrabajo::ReconstruirArmado, "demo", "ficha").unwrap();
+    assert_eq!(indice.tomar_trabajo(ahora).unwrap().unwrap().id, comp);
+    assert!(
+        indice.tomar_trabajo(ahora).unwrap().is_none(),
+        "ficha del armado no debe solaparse con componente del mismo proyecto"
+    );
+    indice.terminar_trabajo(comp, &USO_VACIO).unwrap();
+    assert_eq!(indice.tomar_trabajo(ahora).unwrap().unwrap().id, ficha);
+
+    let act = indice.encolar(TipoTrabajo::ActualizarComponente, "demo", "interfaz").unwrap();
+    assert!(
+        indice.tomar_trabajo(ahora).unwrap().is_none(),
+        "ActualizarComponente no debe solaparse con el armado de la ficha"
+    );
+    indice.terminar_trabajo(ficha, &USO_VACIO).unwrap();
+    assert_eq!(indice.tomar_trabajo(ahora).unwrap().unwrap().id, act);
+
+    let linea = indice.encolar(TipoTrabajo::ReconstruirArmado, "demo", "linea:2026-12").unwrap();
+    assert!(
+        indice.tomar_trabajo(ahora).unwrap().is_none(),
+        "linea del armado no debe solaparse con ActualizarComponente"
+    );
+    indice.terminar_trabajo(act, &USO_VACIO).unwrap();
+    assert_eq!(indice.tomar_trabajo(ahora).unwrap().unwrap().id, linea);
+}

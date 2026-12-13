@@ -107,7 +107,8 @@ impl Escriba {
         let mut nuevos: Vec<_> = cambios
             .iter()
             .filter(|(cambio, _)| {
-                cambio.fecha > desde
+                cambio.origen != Origen::Reconstruido
+                    && cambio.fecha > desde
                     && cambio.componentes.iter().any(|c| c == componente)
                     && !pagina.incorporados.contains(&cambio.id)
             })

@@ -238,9 +238,9 @@ impl ProveedorComando {
                     } else {
                         format!(" ({})", abandonados.join("; "))
                     };
-                    bail!(ErrorDisponibilidad::Proceso(format!(
+                    bail!(
                         "el proveedor excedió el límite de {} segundos{detalle}", self.limite_seg
-                    )));
+                    );
                 }
                 Err(error) => {
                     matar_arbol(&mut hijo, grupo.as_ref());
@@ -320,9 +320,13 @@ fn borrar_subcarpetas_de_llamada(carpeta_trabajo: &Path) -> Result<usize> {
                 continue;
             }
         };
-        if !es_subcarpeta_de_llamada(&entrada.file_name())
-            || !entrada.file_type().is_ok_and(|tipo| tipo.is_dir())
-        {
+        let Some(pid) = pid_de_subcarpeta_de_llamada(&entrada.file_name()) else {
+            continue;
+        };
+        if !entrada.file_type().is_ok_and(|tipo| tipo.is_dir()) {
+            continue;
+        }
+        if super::proceso::proceso_vivo(pid) {
             continue;
         }
         match fs::remove_dir_all(entrada.path()) {
@@ -337,21 +341,19 @@ fn borrar_subcarpetas_de_llamada(carpeta_trabajo: &Path) -> Result<usize> {
 }
 
 /// Si un nombre sigue el patrón de subcarpeta de llamada (`llamada-<pid>-<n>`, con pid y
-/// número numéricos, como los crea `carpeta_de_llamada`).
-fn es_subcarpeta_de_llamada(nombre: &std::ffi::OsStr) -> bool {
-    let Some(nombre) = nombre.to_str() else {
-        return false;
-    };
-    let Some(resto) = nombre.strip_prefix("llamada-") else {
-        return false;
-    };
-    let Some((pid, numero)) = resto.split_once('-') else {
-        return false;
-    };
-    !pid.is_empty()
-        && pid.bytes().all(|byte| byte.is_ascii_digit())
-        && !numero.is_empty()
-        && numero.bytes().all(|byte| byte.is_ascii_digit())
+/// número numéricos, como los crea `carpeta_de_llamada`), devuelve su `pid`.
+fn pid_de_subcarpeta_de_llamada(nombre: &std::ffi::OsStr) -> Option<u32> {
+    let nombre = nombre.to_str()?;
+    let resto = nombre.strip_prefix("llamada-")?;
+    let (pid, numero) = resto.split_once('-')?;
+    if pid.is_empty()
+        || !pid.bytes().all(|byte| byte.is_ascii_digit())
+        || numero.is_empty()
+        || !numero.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    pid.parse().ok()
 }
 
 /// Una subcarpeta de trabajo por llamada: existe mientras dura la llamada y se borra al

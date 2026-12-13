@@ -504,6 +504,14 @@ impl Vigilante {
     }
 
     pub async fn correr(self: Arc<Self>) {
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+        self.correr_hasta(rx).await;
+    }
+
+    pub async fn correr_hasta(self: Arc<Self>, detener: tokio::sync::watch::Receiver<bool>) {
+        if *detener.borrow() {
+            return;
+        }
         let conversacion_inicial = Arc::clone(&self);
         let documentos_inicial = Arc::clone(&self);
         let (conversaciones, documentos) = tokio::join!(
@@ -515,30 +523,48 @@ impl Vigilante {
 
         let conversaciones = Arc::clone(&self);
         let intervalo_conversaciones = self.config.vigilante.intervalo_conversaciones_seg.max(1);
+        let mut detener_conv = detener.clone();
         let bucle_conversaciones = tokio::spawn(async move {
             let mut intervalo = tokio::time::interval(Duration::from_secs(intervalo_conversaciones));
             // Con `Delay`, una pasada larga retrasa la siguiente en vez de dispararlas seguidas.
             intervalo.set_missed_tick_behavior(MissedTickBehavior::Delay);
             intervalo.tick().await;
             loop {
-                intervalo.tick().await;
-                let pasada = Arc::clone(&conversaciones);
-                let resultado = tokio::task::spawn_blocking(move || pasada.pasada_conversaciones()).await;
-                registrar_resultado("conversaciones", resultado);
+                tokio::select! {
+                    _ = detener_conv.changed() => {
+                        if *detener_conv.borrow() {
+                            break;
+                        }
+                    }
+                    _ = intervalo.tick() => {
+                        let pasada = Arc::clone(&conversaciones);
+                        let resultado = tokio::task::spawn_blocking(move || pasada.pasada_conversaciones()).await;
+                        registrar_resultado("conversaciones", resultado);
+                    }
+                }
             }
         });
 
         let documentos = Arc::clone(&self);
         let intervalo_documentos = self.config.vigilante.intervalo_documentos_min.max(1);
+        let mut detener_docs = detener;
         let bucle_documentos = tokio::spawn(async move {
             let mut intervalo = tokio::time::interval(Duration::from_secs(intervalo_documentos.saturating_mul(60)));
             intervalo.set_missed_tick_behavior(MissedTickBehavior::Delay);
             intervalo.tick().await;
             loop {
-                intervalo.tick().await;
-                let pasada = Arc::clone(&documentos);
-                let resultado = tokio::task::spawn_blocking(move || pasada.pasada_documentos()).await;
-                registrar_resultado("documentos", resultado);
+                tokio::select! {
+                    _ = detener_docs.changed() => {
+                        if *detener_docs.borrow() {
+                            break;
+                        }
+                    }
+                    _ = intervalo.tick() => {
+                        let pasada = Arc::clone(&documentos);
+                        let resultado = tokio::task::spawn_blocking(move || pasada.pasada_documentos()).await;
+                        registrar_resultado("documentos", resultado);
+                    }
+                }
             }
         });
         let _ = tokio::join!(bucle_conversaciones, bucle_documentos);

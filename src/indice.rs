@@ -480,14 +480,51 @@ impl Indice {
         Ok(true)
     }
 
+    /// Encola una actualización de componente si no hay ya una pendiente o en curso para ese
+    /// mismo proyecto y componente. A diferencia de `asegurar_trabajo`, un fallo previo en error
+    /// no bloquea futuras actualizaciones cuando llegan actas nuevas.
+    pub fn encolar_actualizacion_componente(&self, proyecto: &str, componente: &str) -> Result<bool> {
+        let tipo = texto_enum(&TipoTrabajo::ActualizarComponente)?;
+        let mut conexion = self.conexion()?;
+        let transaccion = conexion.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existente: bool = transaccion.query_row(
+            "SELECT EXISTS (SELECT 1 FROM trabajos
+             WHERE tipo = ?1 AND proyecto = ?2 AND objetivo = ?3
+               AND estado IN ('pendiente', 'en_curso'))",
+            params![tipo, proyecto, componente],
+            |fila| fila.get(0),
+        )?;
+        if existente {
+            transaccion.commit()?;
+            return Ok(false);
+        }
+        transaccion.execute(
+            "INSERT INTO trabajos (tipo, proyecto, objetivo, estado, creado)
+             VALUES (?1, ?2, ?3, 'pendiente', ?4)",
+            params![tipo, proyecto, componente, fecha_utc(Utc::now())],
+        )?;
+        transaccion.commit()?;
+        Ok(true)
+    }
+
     /// Reabre errores por id de acta o por id numérico de trabajo. Sin filtro, reabre todos.
     pub fn reintentar_trabajos(&self, objetivo: Option<&str>) -> Result<usize> {
+        self.reintentar_trabajos_de(objetivo, None)
+    }
+
+    /// Reabre errores filtrando opcionalmente por objetivo/id y por proyecto.
+    pub fn reintentar_trabajos_de(
+        &self,
+        objetivo: Option<&str>,
+        proyecto: Option<&str>,
+    ) -> Result<usize> {
         Ok(self.conexion()?.execute(
             "UPDATE trabajos SET estado = 'pendiente', intentos = 0, proximo_intento = NULL,
                  error = NULL, terminado = NULL, esperas_disponibilidad = 0, disponibilidad_desde = NULL
              WHERE estado = 'error'
-               AND (?1 IS NULL OR objetivo = ?1 OR CAST(id AS TEXT) = ?1)",
-            [objetivo],
+               AND (?1 IS NULL OR objetivo = ?1 OR CAST(id AS TEXT) = ?1)
+               AND (?2 IS NULL OR proyecto = ?2)",
+            params![objetivo, proyecto],
         )?)
     }
 
@@ -512,13 +549,14 @@ impl Indice {
         )?)
     }
 
-    /// Reabre, como `reintentar_trabajos`, los trabajos en error cuyo error es exactamente `texto`.
-    pub fn reabrir_con_error(&self, texto: &str) -> Result<usize> {
+    /// Reabre, como `reintentar_trabajos`, los trabajos en error del proyecto cuyo error es
+    /// exactamente `texto`.
+    pub fn reabrir_con_error(&self, proyecto: &str, texto: &str) -> Result<usize> {
         Ok(self.conexion()?.execute(
             "UPDATE trabajos SET estado = 'pendiente', intentos = 0, proximo_intento = NULL,
                  error = NULL, terminado = NULL, esperas_disponibilidad = 0, disponibilidad_desde = NULL
-             WHERE estado = 'error' AND error = ?1",
-            [texto],
+             WHERE estado = 'error' AND proyecto = ?1 AND error = ?2",
+            params![proyecto, texto],
         )?)
     }
 
@@ -719,6 +757,23 @@ impl Indice {
         Ok(())
     }
 
+    /// Devuelve a `pendiente` un trabajo frenado por el tope diario sin consumir intentos ni
+    /// dejarlo en error definitivo.
+    pub(crate) fn diferir_trabajo_tope(
+        &self,
+        id: i64,
+        error: &str,
+        proximo: DateTime<Utc>,
+    ) -> Result<()> {
+        let actualizados = self.conexion()?.execute(
+            "UPDATE trabajos SET estado = 'pendiente', error = ?2, proximo_intento = ?3
+             WHERE id = ?1 AND estado = 'en_curso'",
+            params![id, error, fecha_utc(proximo)],
+        )?;
+        ensure!(actualizados == 1, "El trabajo {id} no está en curso");
+        Ok(())
+    }
+
     pub(crate) fn diferir_trabajo_disponibilidad(
         &self,
         id: i64,
@@ -775,18 +830,8 @@ impl Indice {
 
     pub fn uso_del_dia(&self, dia: NaiveDate) -> Result<Uso> {
         let siguiente = dia.succ_opt().ok_or_else(|| anyhow!("No se puede calcular el día siguiente a {dia}"))?;
-        let inicio = dia
-            .and_time(NaiveTime::MIN)
-            .and_local_timezone(Local)
-            .earliest()
-            .ok_or_else(|| anyhow!("No se pudo resolver la medianoche local de {dia}"))?
-            .with_timezone(&Utc);
-        let fin = siguiente
-            .and_time(NaiveTime::MIN)
-            .and_local_timezone(Local)
-            .earliest()
-            .ok_or_else(|| anyhow!("No se pudo resolver la medianoche local de {siguiente}"))?
-            .with_timezone(&Utc);
+        let inicio = inicio_del_dia_en_zona(dia, &Local)?;
+        let fin = inicio_del_dia_en_zona(siguiente, &Local)?;
         let (tokens_entrada, tokens_salida, costo_usd): (i64, i64, Option<f64>) =
             self.conexion()?.query_row(
                 "SELECT COALESCE(SUM(tokens_entrada), 0), COALESCE(SUM(tokens_salida), 0), SUM(costo_usd)
@@ -1067,9 +1112,13 @@ fn chocan(
         (ReconstruirArmado, Ficha) => objetivo_a == "ficha",
         (ActualizarComponente, ReconstruirArmado) => {
             *objetivo_b == format!("componente:{objetivo_a}")
+                || objetivo_b == "ficha"
+                || objetivo_b.starts_with("linea:")
         }
         (ReconstruirArmado, ActualizarComponente) => {
             *objetivo_a == format!("componente:{objetivo_b}")
+                || objetivo_a == "ficha"
+                || objetivo_a.starts_with("linea:")
         }
         (ReconstruirLectura, ReconstruirArmado) | (ReconstruirArmado, ReconstruirLectura) => {
             true
@@ -1080,16 +1129,37 @@ fn chocan(
 }
 
 /// Si dos objetivos de armado del mismo proyecto pueden pisarse los documentos que escriben:
-/// las líneas del mismo mes (incluidas sus partes) y los grupos de ideas o de decisiones con
-/// el mismo nombre (también en partes). Todo lo demás —otro mes, otro grupo, otro tipo—
-/// escribe en archivos e ids distintos.
+/// las líneas del mismo mes (incluidas sus partes), los grupos de ideas o de decisiones con
+/// el mismo nombre (también en partes) y la ficha con cualquier página de componente que lee.
 fn chocan_armado(a: &str, b: &str) -> bool {
+    if (a == "ficha" && b.starts_with("componente:"))
+        || (b == "ficha" && a.starts_with("componente:"))
+    {
+        return true;
+    }
     if let (Some(mes_a), Some(mes_b)) = (mes_de_linea(a), mes_de_linea(b)) {
         return mes_a == mes_b;
     }
     ["ideas:", "decisiones:"].iter().any(|prefijo| {
         matches!((grupo_de(a, prefijo), grupo_de(b, prefijo)), (Some(ga), Some(gb)) if ga == gb)
     })
+}
+
+/// Resuelve el primer instante válido de `dia` en `zona` (en UTC). Si el cambio de horario de
+/// verano salta la medianoche `00:00`, avanza minuto a minuto hasta encontrar el primer minuto
+/// existente del día.
+pub(crate) fn inicio_del_dia_en_zona<Tz: chrono::TimeZone>(
+    dia: NaiveDate,
+    zona: &Tz,
+) -> Result<DateTime<Utc>> {
+    for minuto in 0..=240 {
+        if let Some(hora) = NaiveTime::from_num_seconds_from_midnight_opt(minuto * 60, 0)
+            && let Some(instante) = zona.from_local_datetime(&dia.and_time(hora)).earliest()
+        {
+            return Ok(instante.with_timezone(&Utc));
+        }
+    }
+    anyhow::bail!("No se pudo resolver el inicio local del día {dia}")
 }
 
 /// El mes `AAAA-MM` de un objetivo `linea:<mes>` o `linea:<mes>:<parte>`.
@@ -1136,5 +1206,53 @@ mod pruebas_mutex {
         });
 
         assert_eq!(indice.trabajos_pendientes().unwrap(), 0);
+    }
+
+    #[test]
+    fn inicio_del_dia_resuelve_salto_dst_en_medianoche() {
+        use chrono::{FixedOffset, MappedLocalTime, NaiveDateTime, Offset, TimeZone};
+
+        /// Zona ficticia que salta de 00:00 a 01:00 el 2026-09-06 (como zonas con DST a medianoche).
+        #[derive(Clone, Copy)]
+        struct ZonaSaltoMedianoche;
+
+        impl TimeZone for ZonaSaltoMedianoche {
+            type Offset = FixedOffset;
+
+            fn from_offset(_offset: &Self::Offset) -> Self {
+                ZonaSaltoMedianoche
+            }
+
+            fn offset_from_local_date(&self, _local: &NaiveDate) -> MappedLocalTime<Self::Offset> {
+                MappedLocalTime::Single(FixedOffset::west_opt(4 * 3600).unwrap())
+            }
+
+            fn offset_from_local_datetime(
+                &self,
+                local: &NaiveDateTime,
+            ) -> MappedLocalTime<Self::Offset> {
+                let salto = NaiveDate::from_ymd_opt(2026, 9, 6).unwrap();
+                if local.date() == salto && local.time() < NaiveTime::from_hms_opt(1, 0, 0).unwrap() {
+                    MappedLocalTime::None
+                } else if local.date() >= salto {
+                    MappedLocalTime::Single(FixedOffset::west_opt(3 * 3600).unwrap())
+                } else {
+                    MappedLocalTime::Single(FixedOffset::west_opt(4 * 3600).unwrap())
+                }
+            }
+
+            fn offset_from_utc_date(&self, _utc: &NaiveDate) -> Self::Offset {
+                FixedOffset::west_opt(4 * 3600).unwrap().fix()
+            }
+
+            fn offset_from_utc_datetime(&self, _utc: &NaiveDateTime) -> Self::Offset {
+                FixedOffset::west_opt(4 * 3600).unwrap().fix()
+            }
+        }
+
+        let dia = NaiveDate::from_ymd_opt(2026, 9, 6).unwrap();
+        let inicio = inicio_del_dia_en_zona(dia, &ZonaSaltoMedianoche).unwrap();
+        // 01:00 en UTC-3 equivale a 04:00Z.
+        assert_eq!(inicio, Utc.with_ymd_and_hms(2026, 9, 6, 4, 0, 0).unwrap());
     }
 }

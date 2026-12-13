@@ -183,7 +183,11 @@ pub fn reindexar(app: &App) -> Result<usize> {
 /// Une la web y MCP bajo la misma validación de host, origen y token.
 pub fn router(estado: Arc<Estado>, token: Option<String>, puerto: u16) -> Router {
     let web = ruta_web(estado.clone());
-    let hosts = Arc::new([format!("127.0.0.1:{puerto}"), format!("localhost:{puerto}")]);
+    let hosts = Arc::new([
+        format!("127.0.0.1:{puerto}"),
+        format!("localhost:{puerto}"),
+        format!("[::1]:{puerto}"),
+    ]);
     ruta_mcp(estado)
         .merge(web)
         .layer(middleware::from_fn_with_state(token, validar_token))
@@ -197,29 +201,38 @@ async fn validar_token(
 ) -> Response {
     if let Some(token) = token {
         let esperado = format!("Bearer {token}");
-        let recibido = solicitud
+        let valido = solicitud
             .headers()
             .get(header::AUTHORIZATION)
-            .and_then(|valor| valor.to_str().ok());
-        if recibido != Some(esperado.as_str()) {
+            .and_then(|valor| valor.to_str().ok())
+            .is_some_and(|recibido| igual_tiempo_constante(recibido.as_bytes(), esperado.as_bytes()));
+        if !valido {
             return StatusCode::UNAUTHORIZED.into_response();
         }
     }
     siguiente.run(solicitud).await
 }
 
+fn igual_tiempo_constante(a: &[u8], b: &[u8]) -> bool {
+    let mut diferencia = a.len() ^ b.len();
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diferencia |= usize::from(x ^ y);
+    }
+    diferencia == 0
+}
+
 async fn validar_host_origen(
-    State(hosts_permitidos): State<Arc<[String; 2]>>,
+    State(hosts_permitidos): State<Arc<[String; 3]>>,
     solicitud: Request,
     siguiente: Next,
 ) -> Response {
-    if !host_origen_validos(solicitud.headers(), &hosts_permitidos) {
+    if !host_origen_validos(solicitud.headers(), hosts_permitidos.as_slice()) {
         return StatusCode::FORBIDDEN.into_response();
     }
     siguiente.run(solicitud).await
 }
 
-fn host_origen_validos(encabezados: &HeaderMap, hosts_permitidos: &[String; 2]) -> bool {
+fn host_origen_validos(encabezados: &HeaderMap, hosts_permitidos: &[String]) -> bool {
     let hosts = encabezados.get_all(header::HOST);
     if hosts.iter().count() != 1 {
         return false;

@@ -118,11 +118,36 @@ impl Escriba {
             .collect();
 
         let autor = self.proveedor.nombre();
-        let escritos: Vec<String> = ideas.iter().map(|(idea, _)| idea.id.clone()).collect();
+        // Si el usuario ya revisó una idea con ese mismo id (por ejemplo, sobrevivió a `--rehacer`),
+        // se conserva intacta y no se sobrescribe ni se borra al reintentar el objetivo.
+        let mut revisadas = HashSet::new();
+        for (idea, _) in &ideas {
+            if let Ok((existente, _)) = self.biblioteca.leer_idea(&proyecto.slug, &idea.id)
+                && existente.revisada
+            {
+                revisadas.insert(idea.id.clone());
+            }
+        }
+        let escritos: Vec<String> = ideas
+            .iter()
+            .filter(|(idea, _)| !revisadas.contains(&idea.id))
+            .map(|(idea, _)| idea.id.clone())
+            .collect();
         self.iniciar_escritura(proyecto, objetivo, &escritos, |id| {
-            self.biblioteca.borrar_idea(&proyecto.slug, id, &autor)
+            if self
+                .biblioteca
+                .leer_idea(&proyecto.slug, id)
+                .is_ok_and(|(existente, _)| existente.revisada)
+            {
+                return Ok(false);
+            }
+            self.biblioteca.borrar_idea(&proyecto.slug, id, &autor)?;
+            Ok(true)
         })?;
         for (idea, cuerpo) in &ideas {
+            if revisadas.contains(&idea.id) {
+                continue;
+            }
             self.biblioteca.guardar_idea(idea, cuerpo, &autor)?;
             self.indice.indexar(&doc_de_idea(idea, cuerpo))?;
         }
@@ -168,11 +193,34 @@ impl Escriba {
             .collect();
 
         let autor = self.proveedor.nombre();
-        let escritos: Vec<String> = decisiones.iter().map(|(decision, _)| decision.id.clone()).collect();
+        let mut revisadas = HashSet::new();
+        for (decision, _) in &decisiones {
+            if let Ok((existente, _)) = self.biblioteca.leer_decision(&proyecto.slug, &decision.id)
+                && existente.revisada
+            {
+                revisadas.insert(decision.id.clone());
+            }
+        }
+        let escritos: Vec<String> = decisiones
+            .iter()
+            .filter(|(decision, _)| !revisadas.contains(&decision.id))
+            .map(|(decision, _)| decision.id.clone())
+            .collect();
         self.iniciar_escritura(proyecto, objetivo, &escritos, |id| {
-            self.biblioteca.borrar_decision(&proyecto.slug, id, &autor)
+            if self
+                .biblioteca
+                .leer_decision(&proyecto.slug, id)
+                .is_ok_and(|(existente, _)| existente.revisada)
+            {
+                return Ok(false);
+            }
+            self.biblioteca.borrar_decision(&proyecto.slug, id, &autor)?;
+            Ok(true)
         })?;
         for (decision, cuerpo) in &decisiones {
+            if revisadas.contains(&decision.id) {
+                continue;
+            }
             self.biblioteca.guardar_decision(decision, cuerpo, &autor)?;
             self.indice.indexar(&doc_de_decision(decision, cuerpo))?;
         }
@@ -215,12 +263,13 @@ impl Escriba {
         proyecto: &ProyectoConfig,
         objetivo: &str,
         escritos: &[String],
-        borrar: impl Fn(&str) -> Result<()>,
+        borrar: impl Fn(&str) -> Result<bool>,
     ) -> Result<()> {
         if let Some(anterior) = leer_manifiesto(&self.datos, &proyecto.slug, objetivo)? {
             for id in anterior.escritos.iter().filter(|id| !escritos.contains(id)) {
-                borrar(id)?;
-                self.indice.borrar_documento(id)?;
+                if borrar(id)? {
+                    self.indice.borrar_documento(id)?;
+                }
             }
         }
         let en_progreso = Manifiesto {

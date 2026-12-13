@@ -38,11 +38,20 @@ pub(super) fn matar_arbol(hijo: &mut Child, grupo: Option<&GrupoProcesos>) {
 }
 
 #[cfg(windows)]
-pub(super) use windows::GrupoProcesos;
+pub(super) use windows::{GrupoProcesos, proceso_vivo};
 
 /// Sin Job Objects fuera de Windows: solo queda el respaldo de `matar_arbol`.
 #[cfg(not(windows))]
 pub(super) struct GrupoProcesos;
+
+#[cfg(not(windows))]
+pub(super) fn proceso_vivo(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    let proc = std::path::Path::new("/proc");
+    proc.is_dir() && proc.join(pid.to_string()).exists()
+}
 
 #[cfg(not(windows))]
 impl GrupoProcesos {
@@ -59,12 +68,38 @@ mod windows {
     use std::os::windows::io::AsRawHandle;
     use std::process::Child;
 
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, GetLastError, HANDLE, STILL_ACTIVE};
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
         SetInformationJobObject, TerminateJobObject,
     };
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, GetProcessId, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    /// `true` si el proceso con `pid` sigue vivo en el sistema. En Windows los PIDs de procesos de
+    /// usuario son múltiplos de 4 mayores que 4 (`OpenProcess` ignora los 2 bits bajos, así que
+    /// `pid = 7` abriría el proceso `System` con PID 4). Si `OpenProcess` devuelve
+    /// `ERROR_ACCESS_DENIED`, el proceso existe bajo otro usuario o nivel de privilegio.
+    pub(in crate::escriba) fn proceso_vivo(pid: u32) -> bool {
+        if pid <= 4 || !pid.is_multiple_of(4) {
+            return false;
+        }
+        // SAFETY: `OpenProcess`, `GetProcessId`, `GetExitCodeProcess` y `CloseHandle` operan
+        // sobre handles propios y un puntero de salida válido en pila.
+        unsafe {
+            let asa = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if asa.is_null() {
+                return GetLastError() == ERROR_ACCESS_DENIED;
+            }
+            let mut codigo: u32 = 0;
+            let mismo_pid = GetProcessId(asa) == pid;
+            let ok = GetExitCodeProcess(asa, &raw mut codigo);
+            CloseHandle(asa);
+            mismo_pid && ok != 0 && codigo == STILL_ACTIVE as u32
+        }
+    }
 
     /// Job Object de Windows con `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`: todo proceso que cree el
     /// proveedor entra en el grupo, y cerrar el handle (al soltar el valor, o si Alejandría

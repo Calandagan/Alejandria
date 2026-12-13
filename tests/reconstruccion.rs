@@ -1260,12 +1260,23 @@ fn hecho(tipo: TipoHecho, fecha: &str, titulo: &str, componentes: &[&str]) -> He
 /// Toma de la cola todos los trabajos elegibles y devuelve sus objetivos, en el orden en que
 /// salen. Todos deben ser de armado.
 fn tomar_objetivos(indice: &Indice) -> Vec<String> {
-    let mut objetivos = Vec::new();
+    tomar_trabajos(indice).into_iter().map(|trabajo| trabajo.objetivo).collect()
+}
+
+fn tomar_trabajos(indice: &Indice) -> Vec<alejandria::indice::Trabajo> {
+    let mut tomados = Vec::new();
     while let Some(trabajo) = indice.tomar_trabajo(Utc::now()).unwrap() {
         assert_eq!(trabajo.tipo, TipoTrabajo::ReconstruirArmado, "{trabajo:?}");
-        objetivos.push(trabajo.objetivo);
+        tomados.push(trabajo);
     }
-    objetivos
+    tomados
+}
+
+fn terminar_trabajos(indice: &Indice, trabajos: &[alejandria::indice::Trabajo]) {
+    let sin_uso = Uso { tokens_entrada: 0, tokens_salida: 0, costo_usd: None };
+    for trabajo in trabajos {
+        indice.terminar_trabajo(trabajo.id, &sin_uso).unwrap();
+    }
 }
 
 fn marcar(datos: &Path, objetivos: &[String], estado: EstadoManifiesto) {
@@ -1314,7 +1325,8 @@ fn avanzar_sigue_las_fases_en_orden() {
 
     // Componentes: solo los que tienen hechos.
     assert_eq!(avanzar(indice, proyecto, datos).unwrap(), 2);
-    let componentes = tomar_objetivos(indice);
+    let trabajos_comp = tomar_trabajos(indice);
+    let componentes: Vec<String> = trabajos_comp.iter().map(|t| t.objetivo.clone()).collect();
     assert_eq!(componentes, ["componente:motor", "componente:interfaz"]);
     // Un manifiesto en progreso no cierra la fase.
     marcar(datos, &componentes[..1], EstadoManifiesto::EnProgreso);
@@ -1323,22 +1335,29 @@ fn avanzar_sigue_las_fases_en_orden() {
     assert!(tomar_objetivos(indice).is_empty());
 
     marcar(datos, &componentes, EstadoManifiesto::Hecho);
+    terminar_trabajos(indice, &trabajos_comp);
     assert_eq!(avanzar(indice, proyecto, datos).unwrap(), 1);
-    let ficha = tomar_objetivos(indice);
+    let trabajos_ficha = tomar_trabajos(indice);
+    let ficha: Vec<String> = trabajos_ficha.iter().map(|t| t.objetivo.clone()).collect();
     assert_eq!(ficha, ["ficha"]);
 
     marcar(datos, &ficha, EstadoManifiesto::Hecho);
+    terminar_trabajos(indice, &trabajos_ficha);
     assert_eq!(avanzar(indice, proyecto, datos).unwrap(), 2);
-    let lineas = tomar_objetivos(indice);
+    let trabajos_lineas = tomar_trabajos(indice);
+    let lineas: Vec<String> = trabajos_lineas.iter().map(|t| t.objetivo.clone()).collect();
     assert_eq!(lineas, ["linea:2026-01", "linea:2026-02"]);
 
     marcar(datos, &lineas, EstadoManifiesto::Hecho);
+    terminar_trabajos(indice, &trabajos_lineas);
     assert_eq!(avanzar(indice, proyecto, datos).unwrap(), 2);
-    let ideas_y_decisiones = tomar_objetivos(indice);
+    let trabajos_ideas = tomar_trabajos(indice);
+    let ideas_y_decisiones: Vec<String> = trabajos_ideas.iter().map(|t| t.objetivo.clone()).collect();
     assert_eq!(ideas_y_decisiones, ["ideas:motor", "decisiones:general"]);
     assert_eq!(cargar_plan(datos, "demo").unwrap().unwrap().terminado, None);
 
     marcar(datos, &ideas_y_decisiones, EstadoManifiesto::Hecho);
+    terminar_trabajos(indice, &trabajos_ideas);
     assert_eq!(avanzar(indice, proyecto, datos).unwrap(), 0);
 
     assert!(cargar_plan(datos, "demo").unwrap().unwrap().terminado.is_some());
@@ -3301,4 +3320,71 @@ fn la_estimacion_cubre_cada_prompt_de_lectura() {
         assert_eq!(largo, lote.caracteres + sobrecosto, "{}", lote.id);
     }
     assert!(taller.escriba.indice.trabajos_con_error(None).unwrap().is_empty());
+}
+
+#[test]
+fn rehacer_y_rearmar_conservan_idea_revisada_mismo_titulo_ficha_revisada_y_componente_actualizado() {
+    let taller = taller(
+        &[(1, 3)],
+        guion_de_reconstruccion_completa().into_iter().map(|texto| (texto, 10)).collect(),
+    );
+    let (indice, biblioteca, datos) = (&taller.escriba.indice, &taller.escriba.biblioteca, &taller.datos);
+    aprobar(indice, &taller.proyecto, datos, 1_000_000, Utc::now()).unwrap();
+    while taller.escriba.procesar_siguiente(Utc::now()).unwrap() {}
+    assert!(cargar_plan(datos, "demo").unwrap().unwrap().terminado.is_some());
+
+    // 1) El usuario marca como revisada y cambia el estado de la idea con el MISMO título que
+    //    volverá a generar la reconstrucción.
+    let id_misma = id_idea("demo", "motor", "Caché del motor");
+    let (mut revisada, cuerpo_revisada) = biblioteca.leer_idea("demo", &id_misma).unwrap();
+    revisada.revisada = true;
+    revisada.estado = EstadoIdea::Abandonada;
+    biblioteca.guardar_idea(&revisada, &cuerpo_revisada, "usuario (web)").unwrap();
+
+    // 2) El usuario marca la ficha actual como revisada.
+    let ficha_actual = biblioteca.leer_ficha("demo").unwrap().unwrap();
+    let mut rev = biblioteca.leer_revision("demo").unwrap();
+    rev.ficha_revisada_hash = Some(alejandria::documento::huella(&ficha_actual));
+    biblioteca.guardar_revision("demo", &rev, "usuario (web)").unwrap();
+
+    // 3) La página de componente ya incorporó un acta viva posterior.
+    let (mut pagina, cuerpo_pagina) = biblioteca.leer_componente("demo", "motor").unwrap().unwrap();
+    pagina.incorporados.push("C-acta-viva-1".into());
+    biblioteca.guardar_componente(&pagina, &cuerpo_pagina, "escriba").unwrap();
+
+    let rehecho = taller.escriba.rehacer_reconstruccion(&taller.proyecto).unwrap();
+    assert!(!rehecho.ficha, "una ficha revisada no se borra en --rehacer");
+    assert_eq!(rehecho.componentes, 0, "un componente con actas incorporadas no se borra");
+    assert!(biblioteca.leer_ficha("demo").unwrap().is_some());
+    assert!(biblioteca.leer_componente("demo", "motor").unwrap().is_some());
+
+    // Al volver a reconstruir, la idea revisada con el mismo id NO se sobrescribe.
+    estimar(indice, biblioteca.raiz(), &taller.proyecto, datos, Utc::now()).unwrap();
+    taller.proveedor.agregar(
+        guion_de_reconstruccion_completa().into_iter().map(|texto| (texto, 10)).collect::<Vec<_>>(),
+    );
+    aprobar(indice, &taller.proyecto, datos, 1_000_000, Utc::now()).unwrap();
+    while taller.escriba.procesar_siguiente(Utc::now()).unwrap() {}
+
+    let (conservada, _) = biblioteca.leer_idea("demo", &id_misma).unwrap();
+    assert!(conservada.revisada, "la nueva reconstrucción no debe pisar una idea revisada");
+    assert_eq!(conservada.estado, EstadoIdea::Abandonada, "debe conservar el estado elegido por el usuario");
+}
+
+#[test]
+fn aprobar_un_proyecto_no_reabre_trabajos_de_otro_proyecto() {
+    let taller = taller(&[(1, 3)], Vec::new());
+    let (indice, datos) = (&taller.escriba.indice, &taller.datos);
+    // Otro proyecto con un trabajo detenido por presupuesto.
+    let ajeno = indice.encolar(TipoTrabajo::ReconstruirLectura, "otro", "L0001").unwrap();
+    indice.tomar_trabajo(Utc::now()).unwrap().unwrap();
+    indice.fallar_trabajo(ajeno, PRESUPUESTO_AGOTADO, None).unwrap();
+
+    let encolados = aprobar(indice, &taller.proyecto, datos, 1_000_000, Utc::now()).unwrap();
+    assert_eq!(encolados, 1, "solo debe contar los trabajos del proyecto aprobado");
+    assert_eq!(
+        indice.trabajos_con_error(Some("otro")).unwrap().len(),
+        1,
+        "el trabajo del otro proyecto debe seguir en error"
+    );
 }

@@ -13,24 +13,30 @@ pub mod proveedor;
 use std::collections::HashSet;
 use std::fmt::{self, Write as _};
 use std::panic::{self, AssertUnwindSafe};
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration as DuracionStd;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use chrono::{DateTime, Duration, Local, Utc};
+use globset::GlobSet;
 use serde_json::{Value, json};
 
 use crate::biblioteca::Biblioteca;
 use crate::conversaciones;
+use crate::documento::huella;
 use crate::git;
-use crate::indice::{Indice, TipoTrabajo, Trabajo, Uso};
+use crate::indice::{Indice, TipoTrabajo, Trabajo, Uso, inicio_del_dia_en_zona};
 use crate::modelo::{Acta, ArchivoTocado, Cambio, Origen, id_cambio_de_acta};
-use crate::proyectos::{ProyectoConfig, cargar_proyectos, esta_dentro_de, normalizar};
+use crate::proyectos::{
+    ProyectoConfig, UbicacionConfig, cargar_proyectos, esta_dentro_de, normalizar, relativa,
+};
 use crate::reconstruccion;
 use crate::servicio::herramientas::{doc_de_cambio, doc_de_ficha};
 use crate::secretos::{Exclusiones, Filtro, recortar};
+use crate::vigilante::compilar_globs;
 use campos::{
     MaterialConversacion, archivo_sucio, armar_archivos, armar_verificacion, ediciones_material,
     referencias_validas, ruta_absoluta, ultimos_mensajes,
@@ -235,7 +241,7 @@ impl Escriba {
                 .and_then(|pagina| match pagina {
                     Some(_) => self
                         .indice
-                        .asegurar_trabajo(TipoTrabajo::ActualizarComponente, &cambio.proyecto, componente)
+                        .encolar_actualizacion_componente(&cambio.proyecto, componente)
                         .map(|_| ()),
                     None => Ok(()),
                 });
@@ -259,28 +265,46 @@ impl Escriba {
             bail!("Ya hay una ficha en curso para {proyecto}; inténtalo cuando termine");
         };
         let mut usos = Vec::new();
-        let resultado = self.generar_ficha_con(proyecto, |prompt| {
-            let fecha = Utc::now();
-            ensure!(!self.tope_alcanzado(fecha, &usos)?, TOPE_DIARIO_ALCANZADO);
-            let respuesta = match self.completar_filtrado(prompt) {
-                Ok(respuesta) => respuesta,
-                Err(error) => {
-                    if let Some(uso) = ErrorClaude::uso_en(&error) {
-                        usos.push((fecha, uso.clone()));
+        let resultado = panic::catch_unwind(AssertUnwindSafe(|| {
+            self.generar_ficha_con(proyecto, |prompt| {
+                let fecha = Utc::now();
+                ensure!(!self.tope_alcanzado(fecha, &usos)?, TOPE_DIARIO_ALCANZADO);
+                let respuesta = match self.completar_filtrado(prompt) {
+                    Ok(respuesta) => respuesta,
+                    Err(error) => {
+                        if let Some(uso) = ErrorClaude::uso_en(&error) {
+                            usos.push((fecha, uso.clone()));
+                        }
+                        return Err(error);
                     }
-                    return Err(error);
+                };
+                usos.push((fecha, respuesta.uso.clone()));
+                Ok(respuesta)
+            })
+        }));
+        match resultado {
+            Ok(resultado) => {
+                if !usos.is_empty() {
+                    let error = resultado.as_ref().err().map(error_registrable);
+                    self.indice.registrar_ficha_directa(id_reserva, &usos, error.as_deref())?;
+                } else {
+                    self.indice.borrar_reserva_ficha_directa(id_reserva)?;
                 }
-            };
-            usos.push((fecha, respuesta.uso.clone()));
-            Ok(respuesta)
-        });
-        if !usos.is_empty() {
-            let error = resultado.as_ref().err().map(error_registrable);
-            self.indice.registrar_ficha_directa(id_reserva, &usos, error.as_deref())?;
-        } else {
-            self.indice.borrar_reserva_ficha_directa(id_reserva)?;
+                resultado
+            }
+            Err(carga) => {
+                if !usos.is_empty() {
+                    let _ = self.indice.registrar_ficha_directa(
+                        id_reserva,
+                        &usos,
+                        Some(&format!("pánico al generar la ficha: {}", mensaje_de_panico(carga.as_ref()))),
+                    );
+                } else {
+                    let _ = self.indice.borrar_reserva_ficha_directa(id_reserva);
+                }
+                panic::resume_unwind(carga);
+            }
         }
-        resultado
     }
 
     fn generar_ficha_con(
@@ -327,7 +351,8 @@ impl Escriba {
                 let esta_vieja = conversacion
                     .as_ref()
                     .is_some_and(|copia| copia.encabezado.fin < acta.fecha);
-                if esta_vieja && trabajo.esperas_frescura < MAX_ESPERAS_FRESCURA {
+                let espera_copia = conversacion.is_none() && acta.sesion.is_some();
+                if (esta_vieja || espera_copia) && trabajo.esperas_frescura < MAX_ESPERAS_FRESCURA {
                     self.indice.diferir_trabajo_frescura(
                         trabajo.id,
                         ahora + Duration::minutes(2),
@@ -355,6 +380,22 @@ impl Escriba {
                 self.avanzar_tras(&trabajo);
             }
             Err(error) => {
+                // Alcanzar el tope diario a mitad de un trabajo (por ejemplo, en el intento de
+                // corrección) no debe consumir intentos ni dejar el trabajo en error definitivo: se
+                // difiere hasta el inicio del día local siguiente.
+                if error.chain().any(|causa| causa.to_string() == TOPE_DIARIO_ALCANZADO) {
+                    let instante = ahora.max(Utc::now());
+                    let proximo = instante
+                        .with_timezone(&Local)
+                        .date_naive()
+                        .succ_opt()
+                        .and_then(|siguiente| inicio_del_dia_en_zona(siguiente, &Local).ok())
+                        .unwrap_or_else(|| instante + Duration::hours(1));
+                    escribir_trabajo(trabajo.id, "diferir el trabajo por tope diario", || {
+                        self.indice.diferir_trabajo_tope(trabajo.id, TOPE_DIARIO_ALCANZADO, proximo)
+                    })?;
+                    return Ok(true);
+                }
                 let indisponible = error.downcast_ref::<ErrorDisponibilidad>().is_some();
                 // El presupuesto agotado se reconoce en toda la cadena de causas, aunque alguna
                 // capa le haya agregado contexto, y se registra con el texto exacto de la
@@ -400,28 +441,47 @@ impl Escriba {
     /// Con `1` hay un solo hilo y el comportamiento es el de siempre; con más, cada hilo toma
     /// trabajos que no chocan con los que ya van en curso (`Indice::tomar_trabajo`).
     pub fn correr(self: Arc<Self>) {
+        let _ = self.correr_hasta(Arc::new(AtomicBool::new(false)));
+    }
+
+    /// Igual que `correr`, pero se detiene limpiamente en cuanto `detener` pasa a `true` y
+    /// devuelve los manejadores para esperar a que los trabajos en curso terminen.
+    pub fn correr_hasta(self: Arc<Self>, detener: Arc<AtomicBool>) -> Vec<thread::JoinHandle<()>> {
+        let mut manejadores = Vec::new();
         for indice_hilo in 0..self.trabajos_simultaneos.max(1) {
             let escriba = Arc::clone(&self);
+            let detener = Arc::clone(&detener);
             let resultado = thread::Builder::new()
                 .name(format!("escriba-{indice_hilo}"))
-                .spawn(move || loop {
-                    let turno = panic::catch_unwind(AssertUnwindSafe(|| {
-                        escriba.procesar_siguiente(Utc::now())
-                    }));
-                    match turno {
-                        Ok(Ok(_)) => {}
-                        Ok(Err(error)) => tracing::error!("Falló el trabajador del escriba: {error:#}"),
-                        Err(carga) => tracing::error!(
-                            "El trabajador del escriba entró en pánico: {}",
-                            mensaje_de_panico(carga.as_ref())
-                        ),
+                .spawn(move || {
+                    while !detener.load(Ordering::Relaxed) {
+                        let turno = panic::catch_unwind(AssertUnwindSafe(|| {
+                            escriba.procesar_siguiente(Utc::now())
+                        }));
+                        match turno {
+                            Ok(Ok(_)) => {}
+                            Ok(Err(error)) => {
+                                tracing::error!("Falló el trabajador del escriba: {error:#}")
+                            }
+                            Err(carga) => tracing::error!(
+                                "El trabajador del escriba entró en pánico: {}",
+                                mensaje_de_panico(carga.as_ref())
+                            ),
+                        }
+                        for _ in 0..25 {
+                            if detener.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            thread::sleep(DuracionStd::from_millis(200));
+                        }
                     }
-                    thread::sleep(DuracionStd::from_secs(5));
                 });
-            if let Err(error) = resultado {
-                tracing::error!("No se pudo iniciar el hilo del escriba: {error}");
+            match resultado {
+                Ok(manejador) => manejadores.push(manejador),
+                Err(error) => tracing::error!("No se pudo iniciar el hilo del escriba: {error}"),
             }
         }
+        manejadores
     }
 
     fn ejecutar_trabajo(&self, trabajo: &Trabajo, ahora: DateTime<Utc>) -> Result<Uso> {
@@ -568,7 +628,8 @@ impl Escriba {
             }
         }
         for (pagina, _) in self.biblioteca.listar_componentes(slug)? {
-            if pagina.origen == Origen::Reconstruido {
+            // Se conservan las páginas que ya incorporaron cambios de actas en vivo.
+            if pagina.origen == Origen::Reconstruido && pagina.incorporados.is_empty() {
                 self.biblioteca
                     .borrar_componente(slug, &pagina.componente, autor)?;
                 self.indice
@@ -578,7 +639,17 @@ impl Escriba {
         }
         let ficha_escrita = reconstruccion::leer_manifiesto(&self.datos, slug, "ficha")?
             .is_some_and(|manifiesto| !manifiesto.escritos.is_empty());
-        if ficha_escrita {
+        let ficha_revisada = match (
+            self.biblioteca.leer_ficha(slug)?,
+            self.biblioteca.leer_revision(slug)?,
+        ) {
+            (Some(ficha), revision) => revision
+                .ficha_revisada_hash
+                .as_deref()
+                .is_some_and(|marca| marca == huella(&ficha)),
+            _ => false,
+        };
+        if ficha_escrita && !ficha_revisada {
             self.biblioteca.borrar_ficha(slug, autor)?;
             self.indice.borrar_documento(&format!("FICHA:{slug}"))?;
             rehecho.ficha = true;
@@ -702,12 +773,39 @@ impl Escriba {
         // La carpeta del acta y la de la configuración pueden diferir en barras o mayúsculas:
         // se comparan normalizadas.
         let carpeta = normalizar(&acta.ubicacion.carpeta);
-        let ubicacion = proyectos
+        let encontrado = proyectos
             .iter()
-            .flat_map(|proyecto| proyecto.ubicaciones.iter())
-            .find(|ubicacion| normalizar(&ubicacion.ruta) == carpeta);
-        let Some(ubicacion) = ubicacion.filter(|ubicacion| ubicacion.tipo == "git") else {
+            .filter(|proyecto| proyecto.slug == acta.proyecto)
+            .flat_map(|proyecto| {
+                proyecto
+                    .ubicaciones
+                    .iter()
+                    .map(move |ubicacion| (proyecto, ubicacion))
+            })
+            .find(|(_, ubicacion)| normalizar(&ubicacion.ruta) == carpeta)
+            .or_else(|| {
+                proyectos
+                    .iter()
+                    .flat_map(|proyecto| {
+                        proyecto
+                            .ubicaciones
+                            .iter()
+                            .map(move |ubicacion| (proyecto, ubicacion))
+                    })
+                    .find(|(_, ubicacion)| normalizar(&ubicacion.ruta) == carpeta)
+            });
+        let Some((proyecto, ubicacion)) = encontrado.filter(|(_, u)| u.tipo == "git") else {
             return String::new();
+        };
+        let del_proyecto = match compilar_globs(&proyecto.exclusiones) {
+            Ok(globs) => globs,
+            Err(error) => {
+                tracing::warn!(
+                    proyecto = %proyecto.slug,
+                    "No se pudieron compilar las exclusiones del proyecto al leer el diff; se omite el diff: {error:#}"
+                );
+                return String::new();
+            }
         };
         let raiz = PathBuf::from(&ubicacion.ruta);
         let Ok(estado) = git::estado(&raiz) else {
@@ -717,8 +815,10 @@ impl Escriba {
             .iter()
             .filter(|archivo| archivo_sucio(&estado.sucios, &archivo.ruta))
             .filter(|archivo| {
-                ruta_absoluta(&raiz, &archivo.ruta)
-                    .is_some_and(|ruta| !self.exclusiones.excluida(&ruta))
+                ruta_absoluta(&raiz, &archivo.ruta).is_some_and(|ruta| {
+                    !self.exclusiones.excluida(&ruta)
+                        && !proyecto_excluye(&del_proyecto, Some(ubicacion), &ruta)
+                })
             })
             .map(|archivo| archivo.ruta.clone())
             .collect();
@@ -789,11 +889,16 @@ impl Escriba {
         &self,
         proyecto: &ProyectoConfig,
     ) -> Result<(Vec<Value>, HashSet<String>)> {
+        let del_proyecto = compilar_globs(&proyecto.exclusiones)
+            .with_context(|| format!("compilar exclusiones del proyecto {}", proyecto.slug))?;
         let mut documentos = Vec::new();
         let mut referencias = HashSet::new();
         for especificado in &proyecto.documentos_ficha {
-            for ruta in rutas_documento(proyecto, especificado) {
-                if self.exclusiones.excluida(&ruta) {
+            for (ubicacion, ruta) in rutas_documento(proyecto, especificado) {
+                let ruta = limpiar_ruta_lexica(&ruta);
+                if self.exclusiones.excluida(&ruta)
+                    || proyecto_excluye(&del_proyecto, ubicacion, &ruta)
+                {
                     continue;
                 }
                 let id = format!("doc:{}", normalizar(&ruta.to_string_lossy()));
@@ -946,15 +1051,49 @@ fn recortar_a(texto: &str, maximo: usize) -> String {
     recortado
 }
 
-fn rutas_documento(proyecto: &ProyectoConfig, especificado: &str) -> Vec<PathBuf> {
+fn proyecto_excluye(
+    del_proyecto: &GlobSet,
+    ubicacion: Option<&UbicacionConfig>,
+    ruta: &Path,
+) -> bool {
+    let absoluta = ruta.to_string_lossy();
+    del_proyecto.is_match(normalizar(&absoluta))
+        || ubicacion
+            .is_some_and(|ubicacion| del_proyecto.is_match(normalizar(&relativa(ubicacion, &absoluta))))
+}
+
+fn limpiar_ruta_lexica(ruta: &Path) -> PathBuf {
+    let mut salida = PathBuf::new();
+    for componente in ruta.components() {
+        match componente {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !salida.pop() {
+                    salida.push(componente.as_os_str());
+                }
+            }
+            otro => salida.push(otro.as_os_str()),
+        }
+    }
+    salida
+}
+
+fn rutas_documento<'a>(
+    proyecto: &'a ProyectoConfig,
+    especificado: &str,
+) -> Vec<(Option<&'a UbicacionConfig>, PathBuf)> {
     let especificado = PathBuf::from(especificado);
     if especificado.is_absolute() {
-        return vec![especificado];
+        let ubicacion = proyecto
+            .ubicaciones
+            .iter()
+            .find(|u| esta_dentro_de(&u.ruta, &especificado.to_string_lossy()));
+        return vec![(ubicacion, especificado)];
     }
     proyecto
         .ubicaciones
         .iter()
-        .map(|ubicacion| PathBuf::from(&ubicacion.ruta).join(&especificado))
+        .map(|ubicacion| (Some(ubicacion), PathBuf::from(&ubicacion.ruta).join(&especificado)))
         .collect()
 }
 

@@ -225,13 +225,59 @@ pub(crate) fn esta_sucio(sucios: &[String], archivo: &str) -> bool {
     })
 }
 
-/// Partes de una ruta separadas por `/` o `\`. Se compara por partes y no por texto: pasar a
-/// minúsculas puede cambiar la longitud de una cadena (`İ`), y así tampoco hay riesgo de cortar
-/// una cadena en medio de un carácter.
+/// Partes de una ruta separadas por `/` o `\`, quitando prefijos largos de Windows (`\\?\`) y
+/// resolviendo `.` y `..` léxicamente para que `proyecto/../otro` no pase como prefijo de
+/// `proyecto`. Conserva la raíz (`/` o `//`) para distinguir rutas absolutas de relativas en POSIX.
 fn componentes(ruta: &str) -> Vec<&str> {
-    ruta.split(['/', '\\'])
-        .filter(|parte| !parte.is_empty())
-        .collect()
+    let mut partes = Vec::new();
+    let mut es_absoluta = false;
+    let resto = if let Some(r) = ruta
+        .strip_prefix(r"\\?\")
+        .or_else(|| ruta.strip_prefix(r"\?\"))
+        .or_else(|| ruta.strip_prefix("//?/"))
+        .or_else(|| ruta.strip_prefix("/?/"))
+    {
+        if let Some(unc) = r.get(..4).filter(|p| p.eq_ignore_ascii_case("unc\\") || p.eq_ignore_ascii_case("unc/")).map(|_| &r[4..]) {
+            partes.push("//");
+            es_absoluta = true;
+            unc
+        } else {
+            r
+        }
+    } else if let Some(unc) = ruta.strip_prefix(r"\\").or_else(|| ruta.strip_prefix("//")) {
+        partes.push("//");
+        es_absoluta = true;
+        unc
+    } else if let Some(abs) = ruta.strip_prefix('/').or_else(|| ruta.strip_prefix('\\')) {
+        partes.push("/");
+        es_absoluta = true;
+        abs
+    } else {
+        ruta
+    };
+
+    for parte in resto.split(['/', '\\']) {
+        match parte {
+            "" | "." => {}
+            ".." => {
+                let es_raiz = partes.len() == 1
+                    && (es_absoluta || es_unidad_windows(partes[0]));
+                let puede_subir = !partes.is_empty() && !es_raiz && partes.last() != Some(&"..");
+                if puede_subir {
+                    partes.pop();
+                } else if !es_absoluta && !(partes.len() == 1 && es_unidad_windows(partes[0])) {
+                    partes.push("..");
+                }
+            }
+            otra => partes.push(otra),
+        }
+    }
+    partes
+}
+
+fn es_unidad_windows(segmento: &str) -> bool {
+    let bytes = segmento.as_bytes();
+    bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
 }
 
 fn es_igual(a: &[&str], b: &[&str]) -> bool {

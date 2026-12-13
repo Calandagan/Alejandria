@@ -479,3 +479,14 @@ fn git_temporal(carpeta: &Path, argumentos: &[&str]) {
         .unwrap();
     assert!(salida.status.success(), "git {argumentos:?}: {}", String::from_utf8_lossy(&salida.stderr));
 }
+
+#[test]
+fn ruta_dentro_de_resuelve_puntos_prefijo_largo_y_raiz_posix() {
+    assert!(!ruta_dentro_de("D:/Trabajo/demo/../otro", "D:/Trabajo/demo"));
+    assert!(ruta_dentro_de("D:/Trabajo/demo/sub/../src/lib.rs", "D:/Trabajo/demo"));
+    assert!(ruta_dentro_de(r"\\?\D:\Trabajo\demo\src\lib.rs", "D:/Trabajo/demo"));
+    assert!(ruta_dentro_de(r"\\?\UNC\Servidor\Recurso\demo\a.rs", "//servidor/recurso/demo"));
+    assert!(!ruta_dentro_de("home/user/demo", "/home/user/demo"));
+    assert!(ruta_dentro_de("/home/user/demo/src/lib.rs", "/home/user/demo"));
+    assert!(!ruta_dentro_de("/home/user/demo/../otro", "/home/user/demo"));
+}
