@@ -7,7 +7,7 @@ use axum::extract::{
     rejection::{FormRejection, QueryRejection},
 };
 use axum::http::{HeaderMap, StatusCode};
-use axum::response::{Html, IntoResponse, Response};
+use axum::response::Response;
 use chrono::NaiveDate;
 use serde::Deserialize;
 
@@ -115,10 +115,7 @@ fn revision_de_la_ficha(estado: &Estado, slug: &str) -> Result<(RevisionFicha, S
 }
 
 #[derive(Template)]
-#[template(
-    source = r##"<!doctype html><html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Ficha completa · Alejandría</title><link rel="stylesheet" href="/estilo.css"></head><body><a href="#contenido">Saltar al contenido</a><nav aria-label="Navegación principal"><a href="/">Estantería</a></nav><main id="contenido"><p><a href="/p/{{ slug }}">Volver al proyecto</a></p><h1>{{ titulo }}</h1><section aria-labelledby="ficha-titulo"><h2 id="ficha-titulo">Ficha completa</h2>{% if ficha.is_empty() %}<p>Sin ficha todavía.</p>{% else %}<pre class="texto">{{ ficha }}</pre>{% endif %}</section></main><footer><p>Biblioteca local de proyectos</p></footer></body></html>"##,
-    ext = "html"
-)]
+#[template(path = "ficha.html")]
 struct FichaCompletaTemplate {
     titulo: String,
     slug: String,
@@ -213,7 +210,7 @@ pub(super) async fn proyecto(
     let pendientes = resumen.pendientes.iter().map(SenalProyecto::resumen).collect();
     let ideas = resumen.ideas.iter().map(SenalProyecto::resumen).collect();
     let avisos = resumen.avisos.iter().map(SenalProyecto::resumen).collect();
-    renderizar_proyecto(ProyectoTemplate {
+    renderizar(ProyectoTemplate {
         titulo: &resumen.nombre,
         slug: &slug,
         ficha,
@@ -242,7 +239,7 @@ pub(super) async fn proyecto(
         revision_ficha: revision.texto(),
         ficha_revisada: matches!(revision, RevisionFicha::Revisada),
         huella_ficha,
-    }, &slug)
+    })
 }
 
 /// `POST /p/{slug}/revision/ficha`: guarda la huella de la ficha como la ya revisada, pero solo si
@@ -314,47 +311,6 @@ pub(super) async fn ficha_completa(
         Ok(None) => no_encontrado().await,
         Err(error) => error_interno("ficha completa", error),
     }
-}
-
-fn renderizar_proyecto(plantilla: ProyectoTemplate<'_>, slug: &str) -> Response {
-    match plantilla.render() {
-        Ok(mut html) => {
-            for vista in &plantilla.entradas {
-                let identificador = format!(
-                    "<p>Identificador: {}</p>",
-                    escapar_html(&vista.entrada.id)
-                );
-                let mut detalle = format!(
-                    "{identificador}\n              <p>Ubicación: <span class=\"texto\">{}</span></p>",
-                    escapar_html(&vista.ubicacion),
-                );
-                if !vista.entrada.pendiente_de_procesar
-                    && (!vista.que_hice.is_empty() || !vista.por_que.is_empty())
-                {
-                    detalle.push_str(&format!(
-                        "\n              <p>Qué hizo: <span class=\"texto\">{}</span></p>\n              <p>Por qué: <span class=\"texto\">{}</span></p>",
-                        escapar_html(&vista.que_hice),
-                        escapar_html(&vista.por_que),
-                    ));
-                }
-                html = html.replacen(&identificador, &detalle, 1);
-            }
-            let enlace = format!(
-                "<h3>Ficha</h3>\n    <p><a href=\"/p/{slug}/ficha\">Ver ficha completa</a></p>"
-            );
-            Html(html.replacen("<h3>Ficha</h3>", &enlace, 1)).into_response()
-        }
-        Err(error) => error_interno("plantilla HTML", error),
-    }
-}
-
-fn escapar_html(texto: &str) -> String {
-    texto
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&#39;")
 }
 
 fn fecha_filtro(valor: Option<&str>) -> std::result::Result<Option<NaiveDate>, ()> {

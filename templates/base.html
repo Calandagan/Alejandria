@@ -9,11 +9,21 @@
 <body>
   <a class="saltar" href="#contenido">Saltar al contenido</a>
   <header class="cabecera">
-    <a class="marca" href="/">Alejandría</a>
-    <nav aria-label="Navegación principal">
-      <a href="/">Estantería</a>
-      <a href="/buscar">Buscar</a>
-    </nav>
+    <div class="cabecera-interior">
+      <a class="marca" href="/">Alejandría</a>
+      <div class="cabecera-controles">
+        <nav aria-label="Navegación principal">
+          <a href="/">Estantería</a>
+          <a href="/buscar">Buscar</a>
+        </nav>
+        <form method="post" action="/tema" class="selector-tema" aria-label="Tema de color">
+          <input type="hidden" name="volver" value="/">
+          <button type="submit" name="tema" value="claro" class="tema-opcion tema-claro" aria-pressed="false">Claro</button>
+          <button type="submit" name="tema" value="oscuro" class="tema-opcion tema-oscuro" aria-pressed="false">Oscuro</button>
+          <button type="submit" name="tema" value="auto" class="tema-opcion tema-auto" aria-pressed="true">Auto</button>
+        </form>
+      </div>
+    </div>
   </header>
   <main id="contenido">
     {% block contenido %}{% endblock %}

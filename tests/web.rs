@@ -1336,3 +1336,133 @@ async fn la_busqueda_enlaza_ideas_decisiones_y_componentes() {
     }
     assert!(!html.contains("href=\"#resultado-"), "ningún resultado queda sin página");
 }
+
+#[tokio::test]
+async fn cabeceras_de_seguridad_impiden_enmarcar_y_cachear_html() {
+    let banco = Banco::nuevo();
+    for (uri, espera_no_store) in [("/", true), ("/p/atlas", true), ("/estilo.css", false)] {
+        let respuesta = ruta_web(banco.estado.clone())
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri(uri)
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(respuesta.status().as_u16(), 200, "{uri}");
+        let cabeceras = respuesta.headers();
+        assert_eq!(
+            cabeceras.get("x-frame-options").and_then(|v| v.to_str().ok()),
+            Some("DENY"),
+            "{uri}"
+        );
+        let csp = cabeceras
+            .get("content-security-policy")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(csp.contains("frame-ancestors 'none'"), "{uri}: {csp}");
+        assert!(csp.contains("form-action 'self'"), "{uri}: {csp}");
+        assert_eq!(
+            cabeceras.get("x-content-type-options").and_then(|v| v.to_str().ok()),
+            Some("nosniff"),
+            "{uri}"
+        );
+        assert_eq!(
+            cabeceras.get("referrer-policy").and_then(|v| v.to_str().ok()),
+            Some("same-origin"),
+            "{uri}"
+        );
+        let cache = cabeceras.get("cache-control").and_then(|v| v.to_str().ok());
+        if espera_no_store {
+            assert_eq!(cache, Some("no-store"), "{uri}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn selector_de_tema_alterna_claro_oscuro_y_auto_sin_js() {
+    let banco = Banco::nuevo();
+    let host_local = format!("127.0.0.1:{}", banco.puerto);
+    let origen_local = format!("http://{host_local}");
+
+    // Exige origen local (protección CSRF igual que el resto de formularios POST).
+    let sin_origen = banco.post("/tema", &[("host", &host_local)], "tema=oscuro&volver=/p/atlas").await;
+    assert_eq!(sin_origen.estado, 403);
+
+    // Tema inválido devuelve 400.
+    let invalido = banco.post_local("/tema", "tema=neon&volver=/p/atlas").await;
+    assert_eq!(invalido.estado, 400);
+
+    // Cambiar a oscuro devuelve cookie HttpOnly SameSite=Lax y conserva la ruta de retorno con filtros.
+    let peticion = axum::http::Request::builder()
+        .method("POST")
+        .uri("/tema")
+        .header("host", &host_local)
+        .header("origin", &origen_local)
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(axum::body::Body::from("tema=oscuro&volver=%2Fp%2Fatlas%3Fagente%3Dcodex"))
+        .unwrap();
+    let resp = ruta_web(banco.estado.clone()).oneshot(peticion).await.unwrap();
+    assert_eq!(resp.status().as_u16(), 303);
+    assert_eq!(
+        resp.headers().get("location").and_then(|v| v.to_str().ok()),
+        Some("/p/atlas?agente=codex")
+    );
+    let set_cookie = resp
+        .headers()
+        .get("set-cookie")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(set_cookie.contains("alejandria_tema=oscuro"), "{set_cookie}");
+    assert!(set_cookie.contains("SameSite=Lax"), "{set_cookie}");
+    assert!(set_cookie.contains("HttpOnly"), "{set_cookie}");
+
+    // Destinos externos o inseguros caen de vuelta a "/".
+    for destino in ["//otro.example", "https://otro.example", "/tema"] {
+        let r = banco
+            .post_local("/tema", &format!("tema=claro&volver={destino}"))
+            .await;
+        assert_eq!(r.estado, 303, "{destino}");
+        assert_eq!(r.ubicacion.as_deref(), Some("/"), "{destino}");
+    }
+
+    // Al pedir una página con la cookie, se inyecta data-tema, aria-pressed y ruta de retorno sin JS.
+    for (tema, esperado_attr) in [("oscuro", "data-tema=\"oscuro\""), ("claro", "data-tema=\"claro\"")] {
+        let req = axum::http::Request::builder()
+            .uri("/p/atlas?agente=codex")
+            .header("cookie", format!("alejandria_tema={tema}"))
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let resp = ruta_web(banco.estado.clone()).oneshot(req).await.unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        let html = String::from_utf8(
+            axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap().to_vec(),
+        )
+        .unwrap();
+        assert!(html.contains(&format!("<html lang=\"es\" {esperado_attr}>")), "{html}");
+        assert!(html.contains(&format!(
+            "value=\"{tema}\" class=\"tema-opcion tema-{tema}\" aria-pressed=\"true\""
+        )));
+        assert!(html.contains("name=\"volver\" value=\"/p/atlas?agente=codex\""));
+        assert!(!html.contains("<script"));
+    }
+
+    // Volver a auto borra la cookie con Max-Age=0.
+    let req_auto = axum::http::Request::builder()
+        .method("POST")
+        .uri("/tema")
+        .header("host", &host_local)
+        .header("origin", &origen_local)
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(axum::body::Body::from("tema=auto&volver=/p/atlas"))
+        .unwrap();
+    let resp_auto = ruta_web(banco.estado.clone()).oneshot(req_auto).await.unwrap();
+    assert_eq!(resp_auto.status().as_u16(), 303);
+    let clear_cookie = resp_auto
+        .headers()
+        .get("set-cookie")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(clear_cookie.contains("Max-Age=0"), "{clear_cookie}");
+}
