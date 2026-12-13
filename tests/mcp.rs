@@ -382,3 +382,82 @@ async fn host_y_origin_ajenos_dan_403() -> anyhow::Result<()> {
     let _ = banco.servidor.await;
     Ok(())
 }
+
+#[tokio::test]
+async fn identificador_explicito_por_conexion_en_url_y_cabecera() -> anyhow::Result<()> {
+    let banco = Banco::nuevo().await?;
+
+    // 1. Query parameter ?agente=antigravity sobrescribe un clientInfo genérico ("rmcp").
+    let transporte_query = StreamableHttpClientTransport::from_config(
+        StreamableHttpClientTransportConfig::with_uri(format!(
+            "http://{}/mcp?agente=antigravity",
+            banco.direccion
+        )),
+    );
+    let cliente_query = ClientConfig::new(
+        ClientCapabilities::default(),
+        Implementation::new("rmcp", "0.1.0"),
+    )
+    .serve(transporte_query)
+    .await?;
+    let r1 = llamar(
+        &cliente_query,
+        "registrar_acta",
+        json!({
+            "proyecto": PROYECTO,
+            "modelo": "gemini-4",
+            "carpeta": banco.carpeta,
+            "que_hice": "Acta con query param",
+            "por_que": "Probar agente por conexión",
+            "verificacion": "cargo test",
+            "pendiente": "Nada",
+        }),
+    )
+    .await;
+    assert_ne!(r1.is_error, Some(true), "{}", texto(&r1));
+
+    // 2. Cabecera X-Alejandria-Agente: claude_code sobrescribe clientInfo genérico ("rmcp").
+    let mut headers = std::collections::HashMap::new();
+    headers.insert(
+        axum::http::HeaderName::from_static("x-alejandria-agente"),
+        axum::http::HeaderValue::from_static("claude_code"),
+    );
+    let transporte_hdr = StreamableHttpClientTransport::from_config(
+        StreamableHttpClientTransportConfig::with_uri(format!("http://{}/mcp", banco.direccion))
+            .custom_headers(headers),
+    );
+    let cliente_hdr = ClientConfig::new(
+        ClientCapabilities::default(),
+        Implementation::new("rmcp", "0.1.0"),
+    )
+    .serve(transporte_hdr)
+    .await?;
+    let r2 = llamar(
+        &cliente_hdr,
+        "registrar_acta",
+        json!({
+            "proyecto": PROYECTO,
+            "modelo": "haiku",
+            "carpeta": banco.carpeta,
+            "que_hice": "Acta con cabecera",
+            "por_que": "Probar cabecera de agente",
+            "verificacion": "cargo test",
+            "pendiente": "Nada",
+        }),
+    )
+    .await;
+    assert_ne!(r2.is_error, Some(true), "{}", texto(&r2));
+
+    let actas = banco.estado.biblioteca.listar_actas(PROYECTO)?;
+    assert_eq!(actas.len(), 2);
+    let por_titulo: std::collections::HashMap<_, _> = actas
+        .iter()
+        .map(|a| (a.que_hice.as_str(), a.agente.herramienta.as_str()))
+        .collect();
+    assert_eq!(por_titulo["Acta con query param"], "antigravity");
+    assert_eq!(por_titulo["Acta con cabecera"], "claude_code");
+
+    let _ = cliente_query.cancel().await;
+    banco.apagar(cliente_hdr).await;
+    Ok(())
+}

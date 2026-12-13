@@ -911,6 +911,113 @@ pre.cuerpo {
   margin-bottom: 0.35rem;
 }
 
+/* Vista de Escriba y perfiles de modelo (/escriba) */
+.escriba-resumen {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0.85rem;
+}
+
+.resumen-etiqueta {
+  margin: 0 0 0.25rem;
+  font-size: 0.74rem;
+  font-weight: 600;
+  color: var(--ink-3);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.resumen-valor {
+  margin: 0 0 0.25rem;
+  font-size: 1.15rem;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  color: var(--ink);
+}
+
+.resumen-detalle {
+  margin: 0;
+  font-size: 0.78rem;
+  color: var(--ink-3);
+}
+
+.perfiles-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 22rem), 1fr));
+  gap: 0.9rem;
+}
+
+.perfil-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.7rem;
+  transition: border-color 0.12s ease;
+}
+
+.perfil-card:hover {
+  border-color: var(--border-strong);
+}
+
+.perfil-card-activo {
+  border-color: var(--accent);
+}
+
+.perfil-cabecera {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 0.75rem;
+}
+
+.perfil-cabecera h3 {
+  margin: 0 0 0.15rem;
+}
+
+.perfil-id {
+  margin: 0;
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  color: var(--ink-3);
+}
+
+.perfil-detalle {
+  margin: 0;
+  padding: 0.45rem 0.65rem;
+  border-radius: 0.35rem;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+  font-family: var(--font-mono);
+  font-size: 0.76rem;
+  color: var(--ink-2);
+  overflow-wrap: anywhere;
+}
+
+.perfil-pie {
+  margin-top: auto;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.65rem;
+}
+
+.perfil-sin-clave {
+  font-size: 0.75rem;
+  color: var(--ink-3);
+}
+
+.estado-ok {
+  background: var(--ok-bg);
+  color: var(--ok-ink);
+  border-color: var(--ok-border);
+}
+
+.estado-aviso {
+  background: var(--warn-bg);
+  color: var(--warn-ink);
+  border-color: var(--warn-border);
+}
+
 .resultados,
 .mensajes {
   list-style: none;
@@ -966,6 +1073,10 @@ footer > p {
 @media (max-width: 52rem) {
   .filtros {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .escriba-resumen {
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 

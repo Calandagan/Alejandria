@@ -249,8 +249,8 @@ secret-filter canaries.
 **Milestone 2. Rebuilding a project's history: in progress.**
 - Reconstruct a full project history from its documents and past conversations, starting with a cost estimate (**implemented**, with parallel scribe jobs and `--rehacer`).
 - Readers for **OpenCode** and **Antigravity** (**implemented**, under active hardening against live format updates).
-- An explicit per-connection agent identifier (**pending**). Several MCP clients currently identify themselves the same way.
-- Anchoring each session record to its exact point in the conversation (**pending**).
+- An explicit per-connection agent identifier (**implemented**: `?agente=...` query parameter or `X-Alejandria-Agente` header on `/mcp`, plus `claude_code` normalization).
+- Anchoring each session record to its exact point in the conversation (**implemented**: timestamp windowing between consecutive session records).
 - Known issues from reviews: reader gaps, scale, and small presentation details (**in progress**).
 
 **Milestone 3. The rest: planned.**
@@ -337,7 +337,8 @@ powershell -ExecutionPolicy Bypass -File scripts\quitar-inicio.ps1
 | Command | What it does |
 | --- | --- |
 | `alejandria servir` | Starts the library, the HTTP server (MCP + web), the watcher and the scribe. |
-| `alejandria estado` | Shows the scribe's queue, errors, jobs waiting for the provider, and today's usage. |
+| `alejandria estado` | Shows the scribe's active profile, queue, errors, jobs waiting for the provider, and today's usage. |
+| `alejandria modelo [perfil]` | Lists the configured scribe model profiles or switches the active one. |
 | `alejandria reintentar <id> [--proyecto <slug>]` / `--todos` | Reopens failed scribe jobs (optionally scoped to one project). `<id>` is a session record id, a reconstruction objective (`L0003`, `componente:api`) or a job number. |
 | `alejandria ficha <slug>` | Regenerates a project's card. |
 | `alejandria reindexar` | Rebuilds the index from the library. |
@@ -345,6 +346,10 @@ powershell -ExecutionPolicy Bypass -File scripts\quitar-inicio.ps1
 | `alejandria reconstruir <slug> --estimar [--rehacer]` | Plans the reconstruction of a project's history and prints its estimated token cost (`--rehacer` clears a finished reconstruction while keeping reviewed ideas/decisions/card and live component updates). Nothing is sent to a model. |
 | `alejandria reconstruir <slug> --aprobar <tokens>` | Approves the reconstruction with a token budget. |
 | `alejandria reconstruir <slug>` | Prints the progress of an approved reconstruction. |
+
+### Choosing the scribe model
+
+The default `[escriba]` configuration runs `claude` CLI (`haiku`), but you can define multiple profiles under `[escriba.perfiles.<id>]` in `alejandria.toml` mixing CLI commands (`tipo = "comando"`) and direct HTTP APIs (`tipo = "openai"` for OpenAI/Ollama/compatible servers, `tipo = "anthropic"`, `tipo = "gemini"`). API keys are never stored in the config file: point `api_key_env` to an environment variable name instead (local OpenAI-compatible endpoints such as Ollama can omit `api_key_env`). Switch the active model at any time from **`/escriba`** in the web UI or with **`alejandria modelo <perfil>`** (persisted in `datos/escriba/perfil_activo.txt`).
 
 ### Rebuilding a project's history
 
@@ -479,6 +484,8 @@ Antigravity (`~/.gemini/config/mcp_config.json`):
 ```json
 { "mcpServers": { "alejandria": { "serverUrl": "http://127.0.0.1:8090/mcp" } } }
 ```
+
+If an MCP client reports a generic client name, pass `?agente=<tool>` in the URL (for example `http://127.0.0.1:8090/mcp?agente=antigravity`) or send the `X-Alejandria-Agente` header.
 
 Then tell your agents to use it. Add a short block to the project's `AGENTS.md` / `CLAUDE.md`:
 

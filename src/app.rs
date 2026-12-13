@@ -14,7 +14,7 @@ use crate::config::Config;
 use crate::conversaciones::{
     self, Lector, LectorAntigravity, LectorClaudeCode, LectorCodex, LectorOpenCode,
 };
-use crate::escriba::{Escriba, proveedor::Proveedor};
+use crate::escriba::{Escriba, proveedor::Proveedor, selector::SelectorProveedor};
 use crate::indice::Indice;
 use crate::proyectos::cargar_proyectos;
 use crate::secretos::{Exclusiones, Filtro};
@@ -22,7 +22,10 @@ use crate::servicio::herramientas::{
     Estado, doc_de_acta, doc_de_cambio, doc_de_componente, doc_de_decision, doc_de_ficha,
     doc_de_idea,
 };
-use crate::servicio::{mcp::ruta_mcp, web::ruta_web};
+use crate::servicio::{
+    mcp::ruta_mcp,
+    web::{ruta_web, ruta_web_con_selector},
+};
 use crate::vigilante::{LECTOR_DOCUMENTOS, Vigilante};
 
 pub struct App {
@@ -182,7 +185,21 @@ pub fn reindexar(app: &App) -> Result<usize> {
 
 /// Une la web y MCP bajo la misma validación de host, origen y token.
 pub fn router(estado: Arc<Estado>, token: Option<String>, puerto: u16) -> Router {
-    let web = ruta_web(estado.clone());
+    router_con_selector(estado, None, token, puerto)
+}
+
+/// Igual que `router`, exponiendo también la página de selección de modelo del escriba.
+pub fn router_con_selector(
+    estado: Arc<Estado>,
+    selector_escriba: Option<Arc<SelectorProveedor>>,
+    token: Option<String>,
+    puerto: u16,
+) -> Router {
+    let web = if selector_escriba.is_some() {
+        ruta_web_con_selector(estado.clone(), selector_escriba)
+    } else {
+        ruta_web(estado.clone())
+    };
     let hosts = Arc::new([
         format!("127.0.0.1:{puerto}"),
         format!("localhost:{puerto}"),

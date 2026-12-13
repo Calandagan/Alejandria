@@ -1,5 +1,6 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
+use std::io::BufRead;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
@@ -11,7 +12,7 @@ use serde_json::Value;
 
 use super::{
     Conversacion, Lector, Lectura, Metadatos, Respuesta, Rol, SalidaPrueba, Tokens, abrir_base,
-    archivos_con_extension, entradas, leer_lineas, tokens_de,
+    abrir_lineas, archivos_con_extension, entradas, leer_lineas, tokens_de,
 };
 use crate::proyectos::ruta_dentro_de;
 
@@ -52,7 +53,18 @@ static URI_DE_UNIDAD: LazyLock<regex::bytes::Regex> = LazyLock::new(|| {
 
 /// Código de salida que la herramienta imprime tras la salida de un comando.
 static CODIGO_DE_SALIDA: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)exit code:?\s*(-?\d+)").expect("regex de código de salida válida")
+    Regex::new(r"(?i)(?:command exited with code|exit code:?)\s*(-?\d+)")
+        .expect("regex de código de salida válida")
+});
+
+static TAREA_EN_CURSO: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)background task with task id:\s*([^\s\r\n]+)")
+        .expect("regex de tarea en curso válida")
+});
+
+static TAREA_TERMINADA: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)Task id "([^"]+)" finished with result:"#)
+        .expect("regex de tarea terminada válida")
 });
 
 /// Herramienta con que se guardan las copias de Antigravity (`conversaciones/antigravity/`).
@@ -76,6 +88,9 @@ impl Lector for LectorAntigravity {
             }
             let transcripcion = ruta_de_transcripcion(&entrada.path());
             if !fs::symlink_metadata(&transcripcion).is_ok_and(|metadata| metadata.is_file()) {
+                continue;
+            }
+            if es_subagente(&transcripcion) {
                 continue;
             }
             let id = entrada.file_name().to_string_lossy().into_owned();
@@ -109,6 +124,9 @@ impl Lector for LectorAntigravity {
             .file_name()
             .map(|nombre| nombre.to_string_lossy().into_owned())
             .with_context(|| format!("candidato de Antigravity inválido: {}", archivo.display()))?;
+        if es_subagente(archivo) {
+            return Ok(None);
+        }
         let Some(espacio) = espacio_de_trabajo(&self.raiz, &id)? else {
             return Ok(None);
         };
@@ -129,13 +147,27 @@ impl Lector for LectorAntigravity {
         // aceptable; copiar la de otra herramienta no.
         let mut esperando: VecDeque<Option<String>> = VecDeque::new();
         let mut llamadas = 0_usize;
+        let mut tareas_abiertas: HashMap<String, u64> = HashMap::new();
+        let mut sig_sesion_tarea: u64 = 1;
+        let mut inicio_transcripcion: Option<DateTime<Utc>> = None;
+        let mut fin_transcripcion: Option<DateTime<Utc>> = None;
         leer_lineas(archivo, |paso| {
             let fecha = fecha_de_paso(&paso);
+            if let Some(fecha) = fecha {
+                if inicio_transcripcion.is_none() {
+                    inicio_transcripcion = Some(fecha);
+                }
+                fin_transcripcion = Some(fin_transcripcion.map_or(fecha, |anterior| anterior.max(fecha)));
+            }
             let texto = paso["content"].as_str().unwrap_or_default();
             match paso["type"].as_str() {
                 Some("USER_INPUT") => {
                     esperando.clear();
+                    cerrar_tarea_en_texto(&mut lectura, &mut tareas_abiertas, texto);
                     lectura.mensaje(Rol::Usuario, fecha, texto);
+                }
+                Some("SYSTEM_MESSAGE") => {
+                    cerrar_tarea_en_texto(&mut lectura, &mut tareas_abiertas, texto);
                 }
                 Some("PLANNER_RESPONSE") => {
                     // El mensaje va antes que sus llamadas: las ediciones y pruebas se atribuyen
@@ -148,15 +180,31 @@ impl Lector for LectorAntigravity {
                     // Solo se copia la salida de una prueba. Cualquier otra se descarta, y una
                     // salida sin llamada pendiente también.
                     if let Some(Some(id)) = esperando.pop_front() {
+                        let exit_code = CODIGO_DE_SALIDA
+                            .captures(texto)
+                            .and_then(|codigo| codigo[1].parse().ok());
+                        let task_id = TAREA_EN_CURSO
+                            .captures(texto)
+                            .map(|captura| captura[1].to_owned());
+                        let session_id = if exit_code.is_none()
+                            && let Some(task_id) = task_id
+                        {
+                            let sesion = sig_sesion_tarea;
+                            sig_sesion_tarea += 1;
+                            tareas_abiertas.insert(task_id, sesion);
+                            Some(sesion)
+                        } else {
+                            None
+                        };
                         lectura.resultado(&id, |_| {
                             Respuesta::Resultados(vec![SalidaPrueba {
                                 texto: texto.to_owned(),
-                                exit_code: CODIGO_DE_SALIDA
-                                    .captures(texto)
-                                    .and_then(|codigo| codigo[1].parse().ok()),
-                                session_id: None,
+                                exit_code,
+                                session_id,
                             }])
                         });
+                    } else {
+                        cerrar_tarea_en_texto(&mut lectura, &mut tareas_abiertas, texto);
                     }
                 }
                 _ => {}
@@ -164,10 +212,17 @@ impl Lector for LectorAntigravity {
             if let Some(modelo) = paso["model"].as_str().filter(|modelo| !modelo.is_empty()) {
                 meta.modelo = Some(modelo.to_owned());
             }
-            if let Some(uso) = tokens_de(&paso) {
+            let uso = tokens_de(&paso);
+            let cache_read = paso["cache_read_tokens"].as_u64();
+            if uso.is_some() || cache_read.is_some() {
                 let total = meta.tokens.get_or_insert_with(Tokens::default);
-                total.entrada = total.entrada.saturating_add(uso.entrada);
-                total.salida = total.salida.saturating_add(uso.salida);
+                if let Some(uso) = uso {
+                    total.entrada = total.entrada.saturating_add(uso.entrada);
+                    total.salida = total.salida.saturating_add(uso.salida);
+                }
+                if let Some(cache) = cache_read {
+                    total.entrada = total.entrada.saturating_add(cache);
+                }
             }
         })?;
 
@@ -184,16 +239,86 @@ impl Lector for LectorAntigravity {
                 &format!("Artefacto {nombre}\n\n{}", String::from_utf8_lossy(&contenido)),
             );
         }
-        Ok(lectura.terminar(self.herramienta(), meta))
+        let Some(mut conversacion) = lectura.terminar(self.herramienta(), meta) else {
+            return Ok(None);
+        };
+        if let Some(inicio) = inicio_transcripcion {
+            conversacion.inicio = inicio;
+        }
+        if let Some(fin) = fin_transcripcion {
+            conversacion.fin = conversacion.fin.max(fin);
+        }
+        Ok(Some(conversacion))
     }
 }
 
-/// `brain/<id>/.system_generated/logs/transcript.jsonl` de la carpeta de una conversación.
+/// Prefiere `brain/<id>/.system_generated/logs/transcript_full.jsonl` y cae a `transcript.jsonl`.
 fn ruta_de_transcripcion(carpeta: &Path) -> PathBuf {
-    carpeta
-        .join(".system_generated")
-        .join("logs")
-        .join("transcript.jsonl")
+    let logs = carpeta.join(".system_generated").join("logs");
+    let completa = logs.join("transcript_full.jsonl");
+    if fs::symlink_metadata(&completa).is_ok_and(|metadata| metadata.is_file()) {
+        completa
+    } else {
+        logs.join("transcript.jsonl")
+    }
+}
+
+fn es_subagente(transcripcion: &Path) -> bool {
+    let Ok(mut lector) = abrir_lineas(transcripcion) else {
+        return false;
+    };
+    let mut linea = String::new();
+    while lector.read_line(&mut linea).is_ok_and(|n| n > 0) {
+        let limpia = linea.trim();
+        if !limpia.is_empty()
+            && let Ok(paso) = serde_json::from_str::<Value>(limpia)
+        {
+            return paso["type"].as_str() == Some("SYSTEM_MESSAGE")
+                || (paso["source"].as_str() == Some("SYSTEM")
+                    && paso["content"]
+                        .as_str()
+                        .is_some_and(|texto| texto.contains("sender=")));
+        }
+        linea.clear();
+    }
+    false
+}
+
+fn cerrar_tarea_en_texto(
+    lectura: &mut Lectura,
+    tareas_abiertas: &mut HashMap<String, u64>,
+    texto: &str,
+) {
+    if tareas_abiertas.is_empty() {
+        return;
+    }
+    for captura in TAREA_TERMINADA.captures_iter(texto) {
+        let task_id = &captura[1];
+        if let Some(sesion) = tareas_abiertas.remove(task_id) {
+            let exit_code = CODIGO_DE_SALIDA
+                .captures(texto)
+                .and_then(|codigo| codigo[1].parse().ok());
+            lectura.actualizar_proceso(
+                sesion,
+                SalidaPrueba {
+                    texto: texto.to_owned(),
+                    exit_code,
+                    session_id: None,
+                },
+            );
+        }
+    }
+}
+
+fn cadena_arg(valor: &Value) -> Option<String> {
+    let texto = valor.as_str()?;
+    if texto.starts_with('"')
+        && texto.ends_with('"')
+        && let Ok(desenvuelta) = serde_json::from_str::<String>(texto)
+    {
+        return Some(desenvuelta);
+    }
+    Some(texto.to_owned())
 }
 
 fn fecha_de_paso(paso: &Value) -> Option<DateTime<Utc>> {
@@ -221,20 +346,20 @@ fn registrar_llamadas(
         let mut id = None;
         match llamada["name"].as_str() {
             Some("write_to_file" | "replace_file_content" | "multi_replace_file_content") => {
-                if let Some(ruta) = argumentos["TargetFile"].as_str() {
-                    lectura.edicion(ruta);
+                if let Some(ruta) = cadena_arg(&argumentos["TargetFile"]) {
+                    lectura.edicion(&ruta);
                 }
             }
             Some("write_file" | "edit_file") => {
-                if let Some(ruta) = argumentos["Path"].as_str() {
-                    lectura.edicion(ruta);
+                if let Some(ruta) = cadena_arg(&argumentos["Path"]) {
+                    lectura.edicion(&ruta);
                 }
             }
             Some("run_command") => {
-                if let Some(comando) = argumentos["CommandLine"].as_str() {
+                if let Some(comando) = cadena_arg(&argumentos["CommandLine"]) {
                     *llamadas += 1;
                     let nuevo = format!("llamada-{llamadas}");
-                    lectura.comando(&nuevo, comando, pruebas);
+                    lectura.comando(&nuevo, &comando, pruebas);
                     id = Some(nuevo);
                 }
             }

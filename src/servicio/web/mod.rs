@@ -3,6 +3,7 @@ mod componente;
 mod comun;
 mod conversacion;
 mod entrada;
+mod escriba;
 mod estanteria;
 mod ideas;
 mod proyecto;
@@ -12,13 +13,14 @@ use std::sync::Arc;
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::extract::rejection::FormRejection;
-use axum::extract::{Form, Request};
+use axum::extract::{Form, FromRef, Request};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use serde::Deserialize;
 
+use crate::escriba::selector::SelectorProveedor;
 use super::herramientas::Estado;
 
 const ESTILO: &str = include_str!("../../../estatico/estilo.css");
@@ -41,8 +43,32 @@ struct FormularioTema {
     volver: String,
 }
 
+#[derive(Clone)]
+pub(super) struct EstadoWeb {
+    pub estado: Arc<Estado>,
+    pub selector_escriba: Option<Arc<SelectorProveedor>>,
+}
+
+impl FromRef<EstadoWeb> for Arc<Estado> {
+    fn from_ref(web: &EstadoWeb) -> Self {
+        Arc::clone(&web.estado)
+    }
+}
+
 /// Crea las rutas web de la biblioteca local.
 pub fn ruta_web(estado: Arc<Estado>) -> Router {
+    ruta_web_con_selector(estado, None)
+}
+
+/// Igual que `ruta_web`, habilitando además la vista y cambio en caliente del modelo del escriba.
+pub fn ruta_web_con_selector(
+    estado: Arc<Estado>,
+    selector_escriba: Option<Arc<SelectorProveedor>>,
+) -> Router {
+    let estado_web = EstadoWeb {
+        estado,
+        selector_escriba,
+    };
     Router::new()
         .route("/", get(estanteria::estanteria))
         .route("/p/{slug}", get(proyecto::proyecto))
@@ -55,6 +81,8 @@ pub fn ruta_web(estado: Arc<Estado>) -> Router {
         .route("/p/{slug}/idea/{id}/estado", post(ideas::cambiar_estado))
         .route("/p/{slug}/idea/{id}/revisada", post(ideas::marcar_revisada))
         .route("/p/{slug}/revision/ficha", post(proyecto::marcar_ficha_revisada))
+        .route("/escriba", get(escriba::escriba))
+        .route("/escriba/perfil", post(escriba::cambiar_perfil))
         .route("/tema", post(cambiar_tema))
         .route("/e/{slug}/{id}", get(entrada::entrada))
         .route("/c/{herramienta}/{sesion}", get(conversacion::conversacion))
@@ -62,7 +90,7 @@ pub fn ruta_web(estado: Arc<Estado>) -> Router {
         .route("/estilo.css", get(estilo))
         .fallback(comun::no_encontrado)
         .layer(middleware::from_fn(cabeceras_seguridad))
-        .with_state(estado)
+        .with_state(estado_web)
 }
 
 async fn cambiar_tema(

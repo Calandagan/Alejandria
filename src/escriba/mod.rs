@@ -5,10 +5,12 @@
 //! `campos`; el modelo solo redacta título, cuerpo y componentes, y `notario` valida su respuesta.
 
 pub mod campos;
+pub mod http;
 pub mod instrucciones;
 pub mod notario;
 mod proceso;
 pub mod proveedor;
+pub mod selector;
 
 use std::collections::HashSet;
 use std::fmt::{self, Write as _};
@@ -152,7 +154,10 @@ impl Escriba {
 
         let proyectos = self.proyectos_actuales()?;
         let configuracion = Self::proyecto(&proyectos, proyecto)?;
-        let (conversacion, conversacion_no_identificada) = self.ubicar_conversacion(&acta)?;
+        let (mut conversacion, conversacion_no_identificada) = self.ubicar_conversacion(&acta)?;
+        if let Some(copia) = conversacion.as_mut() {
+            self.acotar_conversacion_al_acta(&acta, copia)?;
+        }
         let archivos = armar_archivos(&acta, conversacion.as_ref());
         let (verificacion, pruebas_material) = armar_verificacion(&acta, conversacion.as_ref());
         let referencias = referencias_validas(&acta, conversacion.as_ref());
@@ -762,6 +767,81 @@ impl Escriba {
         };
         let (encabezado, cuerpo) = conversaciones::leer_copia(&ruta)?;
         Ok((Some(MaterialConversacion { encabezado, cuerpo }), false))
+    }
+
+    /// Acota una copia de conversación a los mensajes ocurridos después del acta anterior de
+    /// esa misma conversación y hasta la fecha de este acta (con 5 s de margen), evitando
+    /// mezclar trabajo de actas previas o trabajo posterior cuando el vigilante lee la sesión
+    /// más tarde. No toca copias sin fechas reales (`UNIX_EPOCH`).
+    fn acotar_conversacion_al_acta(
+        &self,
+        acta: &Acta,
+        copia: &mut MaterialConversacion,
+    ) -> Result<()> {
+        let anclas = conversaciones::anclas_de_copia(&copia.cuerpo);
+        if anclas.is_empty()
+            || anclas
+                .iter()
+                .all(|&(_, fecha, _, _)| fecha == DateTime::UNIX_EPOCH)
+        {
+            return Ok(());
+        }
+        let hasta = acta.fecha + Duration::seconds(5);
+        let actas = self.biblioteca.listar_actas(&acta.proyecto)?;
+        let desde = actas
+            .iter()
+            .filter(|otra| otra.id != acta.id && otra.fecha < acta.fecha)
+            .filter(|otra| match &otra.sesion {
+                Some(sesion) => sesion == &copia.encabezado.sesion,
+                None => {
+                    otra.agente.herramienta == copia.encabezado.herramienta
+                        && esta_dentro_de(&otra.ubicacion.carpeta, &copia.encabezado.cwd)
+                        && otra.fecha >= copia.encabezado.inicio
+                }
+            })
+            .map(|otra| otra.fecha)
+            .max();
+
+        let elegidas: Vec<_> = anclas
+            .iter()
+            .copied()
+            .filter(|&(_, fecha, _, _)| fecha <= hasta && desde.is_none_or(|minima| fecha > minima))
+            .collect();
+        if !elegidas.is_empty() {
+            let mut nuevo_cuerpo = String::new();
+            for &(_, _, ini, fin) in &elegidas {
+                nuevo_cuerpo.push_str(&copia.cuerpo[ini..fin]);
+            }
+            copia.cuerpo = nuevo_cuerpo.trim_end().to_owned();
+            let corto_atras = desde.is_some()
+                && anclas
+                    .iter()
+                    .any(|&(_, fecha, _, _)| desde.is_some_and(|minima| fecha <= minima));
+            let corto_adelante = anclas.iter().any(|&(_, fecha, _, _)| fecha > hasta);
+            let min_n = if corto_atras {
+                elegidas.first().map_or(usize::MAX, |&(n, _, _, _)| n)
+            } else {
+                0
+            };
+            let max_n = if corto_adelante {
+                elegidas.last().map_or(0, |&(n, _, _, _)| n)
+            } else {
+                usize::MAX
+            };
+            copia
+                .encabezado
+                .ediciones
+                .retain(|edicion| edicion.n_mensaje >= min_n && edicion.n_mensaje <= max_n);
+            copia
+                .encabezado
+                .pruebas
+                .retain(|prueba| prueba.n_mensaje >= min_n && prueba.n_mensaje <= max_n);
+        } else if desde.is_some() {
+            copia.cuerpo.clear();
+            copia.encabezado.ediciones.clear();
+            copia.encabezado.pruebas.clear();
+        }
+        Ok(())
     }
 
     fn diff_del_cambio(

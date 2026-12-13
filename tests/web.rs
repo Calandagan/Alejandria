@@ -3,7 +3,9 @@ use std::fs;
 use std::sync::Arc;
 
 use alejandria::biblioteca::Biblioteca;
+use alejandria::config::Config;
 use alejandria::conversaciones::{Conversacion, Mensaje, Rol, guardar_copia};
+use alejandria::escriba::selector::SelectorProveedor;
 use alejandria::indice::{DocIndexado, Indice, TipoDoc, TipoTrabajo};
 use alejandria::modelo::{
     Acta, Agente, Cambio, Decision, EstadoDecision, EstadoIdea, EstadoIntegracion, Idea, Origen,
@@ -11,7 +13,10 @@ use alejandria::modelo::{
 };
 use alejandria::secretos::{Exclusiones, Filtro};
 use alejandria::servicio::herramientas::{doc_de_componente, doc_de_decision, doc_de_idea};
-use alejandria::servicio::{herramientas::Estado, web::ruta_web};
+use alejandria::servicio::{
+    herramientas::Estado,
+    web::{ruta_web, ruta_web_con_selector},
+};
 use chrono::{DateTime, TimeZone, Utc};
 use tempfile::TempDir;
 use tower::ServiceExt;
@@ -1465,4 +1470,166 @@ async fn selector_de_tema_alterna_claro_oscuro_y_auto_sin_js() {
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
     assert!(clear_cookie.contains("Max-Age=0"), "{clear_cookie}");
+}
+
+struct VariableWeb(&'static str);
+
+impl VariableWeb {
+    fn definir(nombre: &'static str, valor: &str) -> Self {
+        unsafe {
+            std::env::set_var(nombre, valor);
+        }
+        Self(nombre)
+    }
+}
+
+impl Drop for VariableWeb {
+    fn drop(&mut self) {
+        unsafe {
+            std::env::remove_var(self.0);
+        }
+    }
+}
+
+#[tokio::test]
+async fn escriba_web_muestra_perfiles_cambia_en_caliente_y_no_filtra_secretos() {
+    let banco = Banco::nuevo();
+
+    // Sin selector conectado, GET /escriba responde 200 con guía sin configurar y CSP estricta.
+    let (estado_sin, html_sin) = banco.get("/escriba").await;
+    assert_eq!(estado_sin, 200);
+    assert!(html_sin.contains("El escriba no está configurado todavía"), "{html_sin}");
+    assert!(!html_sin.contains("<script"));
+
+    // Con selector multiperfil y secreto en variable de entorno, nunca filtra la clave real.
+    let secreto = "sk-SECRETO-NO-EXPONER-WEB-987654321";
+    let _guard = VariableWeb::definir("ALEJANDRIA_WEB_KEY_PRUEBA", secreto);
+    let ruta_config = banco._temporal.path().join("alejandria.toml");
+    fs::write(
+        &ruta_config,
+        r#"
+        [servidor]
+        direccion = "127.0.0.1:8090"
+        [rutas]
+        datos = "datos"
+        [vigilante]
+        intervalo_conversaciones_seg = 60
+        intervalo_documentos_min = 360
+        dias_codex = 3
+        [fuentes]
+        claude_code = "fuentes/claude"
+        codex = "fuentes/codex"
+        [exclusiones]
+        patrones = []
+        patrones_pruebas = []
+        [escriba]
+        perfil_activo = "openai_demo"
+        [escriba.perfiles.openai_demo]
+        tipo = "openai"
+        etiqueta = "OpenAI Demo"
+        modelo = "gpt-4o-mini"
+        api_key_env = "ALEJANDRIA_WEB_KEY_PRUEBA"
+        [escriba.perfiles.ollama_demo]
+        tipo = "openai"
+        etiqueta = "Ollama Demo"
+        modelo = "qwen2.5-coder:7b"
+        url_base = "http://127.0.0.1:11434/v1"
+        "#,
+    )
+    .unwrap();
+    let config = Config::cargar(&ruta_config).unwrap();
+    let selector = Arc::new(
+        SelectorProveedor::desde_config(&config, banco._temporal.path(), banco._temporal.path())
+            .unwrap(),
+    );
+    let router = ruta_web_con_selector(banco.estado.clone(), Some(Arc::clone(&selector)));
+
+    let resp = router
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/escriba")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    assert_eq!(
+        resp.headers()
+            .get("content-security-policy")
+            .and_then(|v| v.to_str().ok()),
+        Some(
+            "default-src 'none'; style-src 'self'; img-src 'self' data:; form-action 'self'; frame-ancestors 'none'; base-uri 'self'"
+        )
+    );
+    let html = String::from_utf8(
+        axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(html.contains("OpenAI Demo"), "{html}");
+    assert!(html.contains("Ollama Demo"), "{html}");
+    assert!(html.contains("ALEJANDRIA_WEB_KEY_PRUEBA lista"), "{html}");
+    assert!(!html.contains(secreto), "la web no debe exponer jamás el secreto");
+    assert!(!html.contains("<script"));
+
+    let host_local = format!("127.0.0.1:{}", banco.puerto);
+    let origen_local = format!("http://127.0.0.1:{}", banco.puerto);
+
+    // Rechaza POST sin Origin local (403).
+    let sin_origen = banco
+        .enviar(
+            router.clone(),
+            "/escriba/perfil",
+            &[("host", &host_local)],
+            "perfil=ollama_demo",
+        )
+        .await;
+    assert_eq!(sin_origen.estado, 403);
+
+    // Rechaza perfil inexistente (400).
+    let invalido = banco
+        .enviar(
+            router.clone(),
+            "/escriba/perfil",
+            &[("host", &host_local), ("origin", &origen_local)],
+            "perfil=no_existe",
+        )
+        .await;
+    assert_eq!(invalido.estado, 400);
+
+    // Cambia al perfil ollama_demo con origen local (303 -> /escriba).
+    let cambio = banco
+        .enviar(
+            router.clone(),
+            "/escriba/perfil",
+            &[("host", &host_local), ("origin", &origen_local)],
+            "perfil=ollama_demo",
+        )
+        .await;
+    assert_eq!(cambio.estado, 303);
+    assert_eq!(cambio.ubicacion.as_deref(), Some("/escriba"));
+    assert_eq!(selector.perfil_activo().as_deref(), Some("ollama_demo"));
+
+    // La recarga de /escriba refleja el nuevo perfil activo.
+    let resp_despues = router
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/escriba")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let html_despues = String::from_utf8(
+        axum::body::to_bytes(resp_despues.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(html_despues.contains("ollama_demo · openai"), "{html_despues}");
 }

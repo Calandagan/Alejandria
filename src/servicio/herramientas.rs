@@ -1918,7 +1918,7 @@ fn herramienta_de_cliente(cliente: &str) -> String {
     let nombre = cliente.trim().to_lowercase();
     if nombre.starts_with("codex") {
         conversaciones::codex::HERRAMIENTA.into()
-    } else if nombre.starts_with("claude-code") {
+    } else if nombre.starts_with("claude-code") || nombre.starts_with("claude_code") {
         conversaciones::claude_code::HERRAMIENTA.into()
     } else if nombre.starts_with("opencode") {
         conversaciones::opencode::HERRAMIENTA.into()

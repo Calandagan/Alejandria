@@ -1,0 +1,84 @@
+{% extends "base.html" %}
+{% block contenido %}
+  <div class="vista-cabecera">
+    <p class="miga"><a href="/">Estantería</a></p>
+    <h1>Escriba y modelos</h1>
+    <p>Selecciona qué modelo procesará las actas, fichas y actualizaciones de componentes.</p>
+  </div>
+
+  <section aria-labelledby="resumen-escriba-titulo">
+    <h2 id="resumen-escriba-titulo">Estado actual</h2>
+    <div class="escriba-resumen">
+      <div class="tarjeta">
+        <p class="resumen-etiqueta">Perfil activo</p>
+        <p class="resumen-valor">{{ perfil_activo_nombre }}</p>
+        {% if configurado %}
+          <p class="resumen-detalle">{{ perfil_activo_id }} · {{ perfil_activo_tipo }}</p>
+        {% else %}
+          <p class="resumen-detalle">Sin configurar en alejandria.toml</p>
+        {% endif %}
+      </div>
+      <div class="tarjeta">
+        <p class="resumen-etiqueta">Consumo de hoy</p>
+        <p class="resumen-valor">{{ tokens_hoy }} tokens</p>
+        <p class="resumen-detalle">
+          {{ tokens_entrada }} entrada · {{ tokens_salida }} salida{% if configurado %} · Tope {{ tope_diario }}{% endif %} · {{ costo_texto }}
+        </p>
+      </div>
+      <div class="tarjeta">
+        <p class="resumen-etiqueta">Cola de trabajo</p>
+        <p class="resumen-valor">{{ pendientes }} pendientes</p>
+        <p class="resumen-detalle">
+          {{ con_error }} con error · {{ esperando_proveedor }} esperando proveedor{% if configurado %} · {{ trabajos_simultaneos }} en paralelo{% endif %}
+        </p>
+      </div>
+    </div>
+  </section>
+
+  <section aria-labelledby="perfiles-titulo">
+    <h2 id="perfiles-titulo">Perfiles configurados</h2>
+    {% if !configurado %}
+      <div class="tarjeta">
+        <p>El escriba no está configurado todavía. Las actas registradas permanecen pendientes.</p>
+        <p>Añade una sección <code>[escriba]</code> y uno o más bloques <code>[escriba.perfiles.&lt;nombre&gt;]</code> en <code>alejandria.toml</code> (CLI local, OpenAI/Ollama, Anthropic o Gemini).</p>
+      </div>
+    {% else %}
+      <div class="perfiles-grid">
+        {% for perfil in perfiles %}
+          <article class="perfil-card{% if perfil.activo %} perfil-card-activo{% endif %}">
+            <div class="perfil-cabecera">
+              <div>
+                <h3>{{ perfil.etiqueta }}</h3>
+                <p class="perfil-id">{{ perfil.id }} · {{ perfil.tipo }}</p>
+              </div>
+              {% if perfil.activo %}
+                <span class="estado estado-ok">Activo</span>
+              {% endif %}
+            </div>
+
+            <p class="perfil-detalle">{{ perfil.detalle }}</p>
+
+            <div class="perfil-pie">
+              {% if perfil.tiene_api_key_env %}
+                {% if perfil.api_key_lista %}
+                  <span class="estado estado-ok">{{ perfil.api_key_env }} lista</span>
+                {% else %}
+                  <span class="estado estado-aviso">Falta {{ perfil.api_key_env }}</span>
+                {% endif %}
+              {% else %}
+                <span class="perfil-sin-clave">Sin API key requerida</span>
+              {% endif %}
+
+              {% if !perfil.activo %}
+                <form method="post" action="/escriba/perfil">
+                  <input type="hidden" name="perfil" value="{{ perfil.id }}">
+                  <button type="submit" class="btn-primario">Usar este modelo</button>
+                </form>
+              {% endif %}
+            </div>
+          </article>
+        {% endfor %}
+      </div>
+    {% endif %}
+  </section>
+{% endblock %}

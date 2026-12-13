@@ -2457,3 +2457,259 @@ fn antigravity_un_error_vacia_la_cola_y_una_salida_posterior_no_se_atribuye() {
         assert!(!volcado.contains(prohibido), "se coló {prohibido}");
     }
 }
+
+#[test]
+fn opencode_v2_y_filtra_subagentes_y_lee_wal_sin_escribir() {
+    let dir = tempfile::tempdir().unwrap();
+    let ruta_db = dir.path().join("opencode.db");
+    let conexion = Connection::open(&ruta_db).unwrap();
+    conexion.execute_batch("PRAGMA journal_mode = WAL;").unwrap();
+    // Esquema v2 sin columna `id` en `session_part` y sin consolidar el WAL.
+    conexion
+        .execute_batch(
+            "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT, title TEXT, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL);
+             CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, data TEXT NOT NULL);
+             CREATE TABLE session_part (message_id TEXT NOT NULL, session_id TEXT NOT NULL, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, data TEXT NOT NULL);",
+        )
+        .unwrap();
+    conexion
+        .execute(
+            "INSERT INTO session_v2 VALUES ('ses_main', NULL, 'D:/demo', 'Principal', 1000, 9000),
+                                            ('ses_sub', 'ses_main', 'D:/demo', 'Subagente', 2000, 8000)",
+            [],
+        )
+        .unwrap();
+    conexion
+        .execute(
+            "INSERT INTO session_message VALUES ('m1', 'ses_main', 1100, 1100, ?1),
+                                                ('m2', 'ses_main', 2000, 2000, ?2),
+                                                ('m3', 'ses_sub', 2100, 2100, ?1)",
+            rusqlite::params![
+                json!({"role": "user"}).to_string(),
+                mensaje_de_asistente("gpt-5", 20, 10).to_string(),
+            ],
+        )
+        .unwrap();
+    conexion
+        .execute(
+            "INSERT INTO session_part VALUES ('m1', 'ses_main', 1100, 1100, ?1),
+                                             ('m2', 'ses_main', 2000, 2000, ?2),
+                                             ('m3', 'ses_sub', 2100, 2100, ?3)",
+            rusqlite::params![
+                parte_de_texto("Revisa el esquema v2").to_string(),
+                parte_de_texto("Listo en sesion principal").to_string(),
+                parte_de_texto("Trabajo del subagente").to_string(),
+            ],
+        )
+        .unwrap();
+
+    let antes = instantanea(dir.path());
+    assert!(antes["opencode.db-wal"].0 > 0);
+    let lector = LectorOpenCode { base: ruta_db.clone() };
+    let candidatos = lector.candidatos(&["D:/demo".to_owned()]).unwrap();
+    assert_eq!(candidatos.len(), 1);
+    assert!(candidatos[0].to_string_lossy().ends_with("#ses_main"));
+    assert!(lector.firma(&candidatos[0]).unwrap().is_some());
+    let c = lector.leer(&candidatos[0], &patrones()).unwrap().unwrap();
+    assert_eq!(c.mensajes.len(), 2);
+    assert_eq!(c.mensajes[1].texto, "Listo en sesion principal");
+    // Al leer directamente el subagente devuelve None.
+    let sub = PathBuf::from(format!("{}#ses_sub", ruta_db.display()));
+    assert!(lector.leer(&sub, &patrones()).unwrap().is_none());
+    // La carpeta de origen sigue intacta.
+    assert_eq!(instantanea(dir.path()), antes);
+}
+
+#[test]
+fn antigravity_formato_real_async_wal_y_subagentes() {
+    let dir = tempfile::tempdir().unwrap();
+    let antigravity = Antigravity::nueva(dir.path());
+    // Base con WAL sin consolidar.
+    let ruta_db = antigravity.raiz.join("conversations/conv-real.db");
+    let conn = Connection::open(&ruta_db).unwrap();
+    conn.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         CREATE TABLE trajectory_metadata_blob (id INTEGER, data BLOB);
+         INSERT INTO trajectory_metadata_blob VALUES (1, ?1);",
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE trajectory_metadata_blob SET data = ?1 WHERE id = 1",
+        [blob_con_uri("file:///d%3A/demo%20wal")],
+    )
+    .unwrap();
+
+    let logs = antigravity.raiz.join("brain/conv-real/.system_generated/logs");
+    fs::create_dir_all(&logs).unwrap();
+    // `transcript.jsonl` truncado vs `transcript_full.jsonl` completo.
+    fs::write(logs.join("transcript.jsonl"), paso_de_usuario(0, "TRUNCADO").to_string() + "\n").unwrap();
+    let pasos = [
+        paso_de_usuario(0, "Corre las pruebas"),
+        json!({
+            "step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE",
+            "created_at": "2026-05-01T10:00:05Z", "model": "gemini-pro",
+            "input_tokens": 100, "cache_read_tokens": 400, "output_tokens": 25,
+            "content": "Lanzando pruebas",
+            "tool_calls": [
+                {"name": "run_command", "args": {"CommandLine": "\"cargo test\""}},
+                {"name": "edit_file", "args": {"Path": "\"d:\\\\demo wal\\\\src\\\\lib.rs\""}}
+            ]
+        }),
+        paso_generico(2, "Tool is running as a background task with task id: conv-real/task-7\n"),
+        paso_generico(3, "Edited cleanly"),
+        json!({
+            "step_index": 4, "source": "SYSTEM", "type": "SYSTEM_MESSAGE",
+            "created_at": "2026-05-01T10:00:15Z",
+            "content": "Task id \"conv-real/task-7\" finished with result:\nCommand exited with code 1.\n\nCommand output:\n2 failed"
+        }),
+    ];
+    fs::write(
+        logs.join("transcript_full.jsonl"),
+        pasos.iter().map(Value::to_string).collect::<Vec<_>>().join("\n") + "\n",
+    )
+    .unwrap();
+    // Artefacto más antiguo que el último turno de la transcripción.
+    antigravity.archivo("conv-real", "plan.md", "Plan previo", 1_700_000_000);
+
+    // Subagente que empieza con SYSTEM_MESSAGE: debe ignorarse.
+    antigravity.base("sub-1", &[blob_con_uri("file:///d%3A/demo%20wal")], None);
+    let logs_sub = antigravity.raiz.join("brain/sub-1/.system_generated/logs");
+    fs::create_dir_all(&logs_sub).unwrap();
+    fs::write(
+        logs_sub.join("transcript_full.jsonl"),
+        json!({
+            "step_index": 0, "source": "SYSTEM", "type": "SYSTEM_MESSAGE",
+            "created_at": "2026-05-01T10:00:10Z",
+            "content": "[Message] sender=conv-real content=Investiga esto"
+        })
+        .to_string()
+            + "\n",
+    )
+    .unwrap();
+    let antes_convs = instantanea(&antigravity.raiz.join("conversations"));
+
+    let lector = LectorAntigravity { raiz: antigravity.raiz.clone() };
+    let candidatos = lector.candidatos(&["D:/demo wal".to_owned()]).unwrap();
+    assert_eq!(candidatos, [logs.join("transcript_full.jsonl")]);
+    let c = lector.leer(&candidatos[0], &patrones()).unwrap().unwrap();
+
+    assert_eq!(c.cwd, "d:/demo wal");
+    assert_eq!(c.tokens, Some(Tokens { entrada: 500, salida: 25 }));
+    assert_eq!(c.ediciones.len(), 1);
+    assert_eq!(c.ediciones[0].ruta, r"d:\demo wal\src\lib.rs");
+    assert_eq!(c.pruebas.len(), 1);
+    assert_eq!(c.pruebas[0].comando, "cargo test");
+    assert_eq!(c.pruebas[0].exit_code, Some(1));
+    assert!(c.pruebas[0].extracto.contains("2 failed"));
+    assert_eq!(
+        c.fin,
+        chrono::DateTime::parse_from_rfc3339("2026-05-01T10:00:15Z")
+            .unwrap()
+            .to_utc()
+    );
+    assert!(!c.mensajes.iter().any(|m| m.texto.contains("TRUNCADO")));
+    assert_eq!(instantanea(&antigravity.raiz.join("conversations")), antes_convs);
+    assert!(lector.leer(&logs_sub.join("transcript_full.jsonl"), &patrones()).unwrap().is_none());
+}
+
+#[test]
+fn pruebas_windows_comillas_y_go_bun_jest() {
+    let ruta = Path::new(env!("CARGO_MANIFEST_DIR")).join("alejandria.example.toml");
+    let config = Config::cargar(&ruta).unwrap();
+    let patrones = RegexSet::new(config.exclusiones.patrones_pruebas).unwrap();
+    let casos = [
+        ("cargo.exe test --test web", true),
+        ("npm.cmd test", true),
+        (r#""C:\Program Files\nodejs\npm.cmd" test"#, true),
+        ("cd apps/web && cargo.exe test", true),
+        ("go test ./...", true),
+        ("bun test src/", true),
+        ("npx jest src/app.test.ts", true),
+        (r#"git commit -m "fix; cargo test""#, false),
+        ("./herramienta vitest run", false),
+    ];
+    let discrepancias: Vec<_> = casos
+        .into_iter()
+        .filter(|(comando, esperado)| es_prueba(comando, &patrones) != *esperado)
+        .collect();
+    assert!(discrepancias.is_empty(), "{discrepancias:?}");
+}
+
+#[test]
+fn claude_code_tolera_barra_final_sin_sidechain_usage_y_exit_code() {
+    let dir = tempfile::tempdir().unwrap();
+    let carpeta = dir.path().join("D--Trabajo-Demo");
+    fs::create_dir(&carpeta).unwrap();
+    let sesion = carpeta.join("ses.jsonl");
+    fs::write(&sesion, "").unwrap();
+    let lector = LectorClaudeCode { raiz: dir.path().to_path_buf() };
+    assert_eq!(lector.candidatos(&[r"D:\Trabajo\Demo\".to_owned()]).unwrap(), [sesion]);
+
+    let c = sesion_sintetica(&lector, &[
+        json!({"type": "user", "message": {"content": "Corre pruebas"}}),
+        json!({"type": "assistant", "message": {
+            "id": "m1",
+            "content": [
+                {"type": "text", "text": "Ejecutando"},
+                {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "cargo test"}},
+                {"type": "tool_use", "id": "t2", "name": "Bash", "input": {"command": "pytest"}}
+            ],
+            "usage": {"input_tokens": 10, "output_tokens": 4}
+        }}),
+        // Chunk posterior del mismo mensaje sin `usage`: no debe borrar los tokens anteriores.
+        json!({"type": "assistant", "message": {"id": "m1", "content": []}}),
+        json!({"type": "user", "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "t1", "content": "error\nexit code: 2", "is_error": true},
+            {"type": "tool_result", "tool_use_id": "t2", "content": "ok"}
+        ]}, "toolUseResult": {"exitCode": 0}}),
+    ]);
+    assert_eq!(c.tokens, Some(Tokens { entrada: 10, salida: 4 }));
+    assert_eq!(c.pruebas.len(), 2);
+    assert_eq!(c.pruebas[0].exit_code, Some(2));
+    assert_eq!(c.pruebas[1].exit_code, Some(0));
+}
+
+#[test]
+fn codex_shell_array_local_shell_write_stdin_y_filtros() {
+    let c = sesion_sintetica(&codex(), &[
+        json!({"type": "response_item", "payload": {
+            "type": "message", "role": "user",
+            "content": [
+                {"type": "input_text", "text": "<environment_context>oculto</environment_context>"},
+                {"type": "input_text", "text": "Ejecuta las pruebas"}
+            ]
+        }}),
+        json!({"type": "response_item", "payload": {
+            "type": "function_call", "call_id": "c_shell", "name": "shell",
+            "arguments": r#"{"command": ["bash", "-lc", "cargo test"]}"#
+        }}),
+        json!({"type": "response_item", "payload": {
+            "type": "function_call_output", "call_id": "c_shell",
+            "output": "Process exited with code 0\ntest result: ok"
+        }}),
+        json!({"type": "response_item", "payload": {
+            "type": "local_shell_call", "call_id": "c_local",
+            "action": {"type": "exec", "command": ["powershell", "-Command", "pytest -q"]}
+        }}),
+        json!({"type": "response_item", "payload": {
+            "type": "local_shell_call_output", "call_id": "c_local",
+            "output": {"output": "corriendo", "session_id": 42}
+        }}),
+        json!({"type": "response_item", "payload": {
+            "type": "function_call", "call_id": "c_wait", "name": "write_stdin",
+            "arguments": r#"{"session_id": 42}"#
+        }}),
+        json!({"type": "response_item", "payload": {
+            "type": "function_call_output", "call_id": "c_wait",
+            "output": {"output": "1 failed", "exit_code": 1}
+        }}),
+    ]);
+    assert_eq!(c.mensajes.len(), 1);
+    assert_eq!(c.mensajes[0].texto, "Ejecuta las pruebas");
+    assert_eq!(c.pruebas.len(), 2);
+    assert_eq!(c.pruebas[0].comando, "cargo test");
+    assert_eq!(c.pruebas[0].exit_code, Some(0));
+    assert_eq!(c.pruebas[1].comando, "pytest -q");
+    assert_eq!(c.pruebas[1].exit_code, Some(1));
+    assert!(c.pruebas[1].extracto.contains("1 failed"));
+}

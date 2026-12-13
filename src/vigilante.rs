@@ -139,7 +139,8 @@ impl Vigilante {
             }
         };
         let Some((proyecto, _)) = ubicacion_de(proyectos, &conversacion.cwd) else {
-            marcar()?;
+            // No marcamos la lectura: si el usuario registra este proyecto más adelante, las
+            // conversaciones previas deben seguir disponibles en la próxima pasada o importación.
             return Ok(false);
         };
         let destino = self

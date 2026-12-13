@@ -1,8 +1,9 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
 use anyhow::Result;
-use regex::RegexSet;
+use regex::{Regex, RegexSet};
 
 use super::{
     Conversacion, Lector, Lectura, Metadatos, Respuesta, Rol, SalidaPrueba, Tokens,
@@ -23,6 +24,11 @@ pub fn codificar_carpeta_claude(ruta: &str) -> String {
 /// Herramienta con que se guardan las copias de Claude Code (`conversaciones/claude_code/`).
 pub const HERRAMIENTA: &str = "claude_code";
 
+static CODIGO_DE_SALIDA: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:exit code|exited with code)[:\s]+(-?\d+)")
+        .expect("regex de código de salida válida")
+});
+
 impl Lector for LectorClaudeCode {
     fn herramienta(&self) -> &'static str {
         HERRAMIENTA
@@ -31,6 +37,7 @@ impl Lector for LectorClaudeCode {
     fn candidatos(&self, ubicaciones: &[String]) -> Result<Vec<PathBuf>> {
         let prefijos: Vec<_> = ubicaciones
             .iter()
+            .map(|ruta| ruta.trim_end_matches(['/', '\\']))
             .filter(|ruta| !ruta.is_empty())
             .map(|ruta| codificar_carpeta_claude(ruta).to_ascii_lowercase())
             .collect();
@@ -66,9 +73,6 @@ impl Lector for LectorClaudeCode {
                     *destino = linea[campo].as_str().map(str::to_owned);
                 }
             }
-            if lateral != Some(false) {
-                return;
-            }
             let rol = match linea["type"].as_str() {
                 Some("user") => Rol::Usuario,
                 Some("assistant") => Rol::Asistente,
@@ -82,7 +86,9 @@ impl Lector for LectorClaudeCode {
                 }
                 let uso = tokens_con_cache(&mensaje["usage"]);
                 if let Some(id) = mensaje["id"].as_str() {
-                    usos_por_id.insert(id.to_owned(), uso);
+                    if let Some(uso) = uso {
+                        usos_por_id.insert(id.to_owned(), Some(uso));
+                    }
                 } else if let Some(uso) = uso {
                     sumar_uso(&mut meta.tokens, uso);
                 }
@@ -123,10 +129,23 @@ impl Lector for LectorClaudeCode {
                     }
                     (Rol::Usuario, Some("tool_result")) => {
                         if let Some(id) = bloque["tool_use_id"].as_str() {
+                            let texto = textos(&bloque["content"], &["text", "output_text"]);
+                            let exit_code = bloque["exitCode"]
+                                .as_i64()
+                                .or_else(|| {
+                                    CODIGO_DE_SALIDA
+                                        .captures(&texto)
+                                        .and_then(|c| c[1].parse().ok())
+                                })
+                                .or_else(|| {
+                                    (bloque["is_error"].as_bool() == Some(true)).then_some(1)
+                                })
+                                .or_else(|| linea["toolUseResult"]["exitCode"].as_i64());
                             lectura.resultado(id, |_| {
                                 Respuesta::Resultados(vec![SalidaPrueba {
-                                    texto: textos(&bloque["content"], &["text", "output_text"]),
-                                    ..SalidaPrueba::default()
+                                    texto,
+                                    exit_code,
+                                    session_id: None,
                                 }])
                             });
                         }

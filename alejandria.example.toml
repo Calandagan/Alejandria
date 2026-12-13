@@ -58,12 +58,13 @@ patrones = [
 ]
 # Commands that count as test runs when the watcher reads a conversation. A pattern that starts
 # with `^` must match at the command position.
-patrones_pruebas = ["cargo test", "unittest", "npm test", "dotnet test", "Invoke-Pester", 'node\s+--test', 'npm\s+run\s+test', 'npm\s+--prefix(?:\s+\S+)?\s+test', 'pnpm\s+test', '^(?:(?:npx|pnpm(?:\s+(?:exec|dlx))?|yarn|bunx|(?:uv|poetry)\s+run|(?:python3?(?:\.exe)?|py(?:\s+-3(?:\.\d+)?)?)\s+-m)\s+)?(?:vitest|pytest)(?:\s|$)']
+patrones_pruebas = ["cargo test", "unittest", "npm test", "dotnet test", "Invoke-Pester", "go test", "bun test", 'node\s+--test', 'npm\s+run\s+test', 'npm\s+--prefix(?:\s+\S+)?\s+test', 'pnpm\s+test', '^(?:(?:npx|pnpm(?:\s+(?:exec|dlx))?|yarn|bunx|(?:uv|poetry)\s+run|(?:python3?(?:\.exe)?|py(?:\s+-3(?:\.\d+)?)?)\s+-m)\s+)?(?:vitest|jest|pytest)(?:\s|$)']
 
-# The scribe: a command-line model that turns each session record into a cited change entry.
-# This example uses Claude Code in print mode with a small model, without tools, without other MCP
-# servers and without saving sessions: the model only writes. Remove this section to run without
-# a scribe; session records stay visible as "pending".
+# The scribe: turns each session record into a cited change entry.
+# By default this example defines Claude Code in print mode, and you can also define multiple
+# profiles under `[escriba.perfiles.<name>]` (CLI tools or direct OpenAI / Ollama / Anthropic /
+# Gemini HTTP APIs) and switch between them at any time via `/escriba` in the web UI or
+# `alejandria modelo <profile>`. Remove `[escriba]` to run without a scribe.
 [escriba]
 programa = "claude"
 argumentos = ["-p", "--model", "haiku", "--output-format", "json", "--no-session-persistence", "--strict-mcp-config", "--tools", ""]
@@ -79,3 +80,45 @@ tope_tokens_diario = 2000000
 # Jobs that would write the same file still run one at a time; reconstructions (reading batches
 # and assembly objectives) are where raising this to 3 or 4 pays off.
 trabajos_simultaneos = 1
+# Optional active profile on first start (when multiple `[escriba.perfiles.*]` exist):
+# perfil_activo = "claude_haiku"
+
+# Optional multi-profile examples (CLI presets + direct HTTP APIs):
+# [escriba.perfiles.claude_haiku]
+# tipo = "comando"
+# etiqueta = "Claude CLI · Haiku"
+# programa = "claude"
+# argumentos = ["-p", "--model", "haiku", "--output-format", "json", "--no-session-persistence", "--strict-mcp-config", "--tools", ""]
+# formato = "claude_json"
+#
+# [escriba.perfiles.codex_cli]
+# tipo = "comando"
+# etiqueta = "Codex CLI"
+# programa = "codex"
+# argumentos = ["exec", "-"]
+# formato = "texto"
+#
+# [escriba.perfiles.openai_mini]
+# tipo = "openai"
+# etiqueta = "OpenAI · GPT-4o mini"
+# modelo = "gpt-4o-mini"
+# api_key_env = "OPENAI_API_KEY"
+#
+# [escriba.perfiles.ollama_local]
+# tipo = "openai"
+# etiqueta = "Ollama local · Qwen 2.5 Coder"
+# modelo = "qwen2.5-coder:7b"
+# url_base = "http://127.0.0.1:11434/v1"
+#
+# [escriba.perfiles.anthropic_haiku]
+# tipo = "anthropic"
+# etiqueta = "Anthropic API · Claude Haiku"
+# modelo = "claude-haiku-4-5"
+# api_key_env = "ANTHROPIC_API_KEY"
+# max_tokens = 8192
+#
+# [escriba.perfiles.gemini_flash]
+# tipo = "gemini"
+# etiqueta = "Gemini API · Flash"
+# modelo = "gemini-2.5-flash"
+# api_key_env = "GEMINI_API_KEY"

@@ -24,19 +24,69 @@ pub struct LectorOpenCode {
 /// Herramienta con que se guardan las copias de OpenCode (`conversaciones/opencode/`).
 pub const HERRAMIENTA: &str = "opencode";
 
+struct TablasOpenCode {
+    sesion: &'static str,
+    mensaje: &'static str,
+    parte: &'static str,
+    orden_parte: &'static str,
+    tiene_parent_id: bool,
+}
+
+fn detectar_esquema(conexion: &rusqlite::Connection, base: &Path) -> Result<TablasOpenCode> {
+    let es_v2 = conexion
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'session_v2'",
+            [],
+            |_| Ok(()),
+        )
+        .optional()
+        .with_context(|| format!("consultar el esquema de OpenCode {}", base.display()))?
+        .is_some();
+    let (sesion, mensaje, parte, orden_parte) = if es_v2 {
+        ("session_v2", "session_message", "session_part", "time_created, rowid")
+    } else {
+        ("session", "message", "part", "time_created, id")
+    };
+    let mut consulta = conexion.prepare(&format!("PRAGMA table_info({sesion})"))?;
+    let mut filas = consulta.query([])?;
+    let mut tiene_parent_id = false;
+    while let Some(fila) = filas.next()? {
+        if fila.get::<_, String>(1)?.eq_ignore_ascii_case("parent_id") {
+            tiene_parent_id = true;
+            break;
+        }
+    }
+    Ok(TablasOpenCode {
+        sesion,
+        mensaje,
+        parte,
+        orden_parte,
+        tiene_parent_id,
+    })
+}
+
 impl Lector for LectorOpenCode {
     fn herramienta(&self) -> &'static str {
         HERRAMIENTA
     }
 
-    /// Las sesiones cuyo directorio cae dentro de alguna ubicación. No hay límite de antigüedad,
-    /// así que `candidatos_historicos` es lo mismo.
+    /// Las sesiones cuyo directorio cae dentro de alguna ubicación, excluyendo subagentes.
+    /// No hay límite de antigüedad, así que `candidatos_historicos` es lo mismo.
     fn candidatos(&self, ubicaciones: &[String]) -> Result<Vec<PathBuf>> {
         if !self.base.is_file() {
             return Ok(Vec::new());
         }
         let conexion = abrir_base(&self.base, "OpenCode")?;
-        let mut consulta = conexion.prepare("SELECT id, directory FROM session")?;
+        let esquema = detectar_esquema(&conexion, &self.base)?;
+        let filtro_padre = if esquema.tiene_parent_id {
+            " WHERE parent_id IS NULL OR parent_id = ''"
+        } else {
+            ""
+        };
+        let mut consulta = conexion.prepare(&format!(
+            "SELECT id, directory FROM {}{}",
+            esquema.sesion, filtro_padre
+        ))?;
         let sesiones = consulta.query_map([], |fila| {
             Ok((fila.get::<_, String>(0)?, fila.get::<_, Option<String>>(1)?))
         })?;
@@ -65,13 +115,16 @@ impl Lector for LectorOpenCode {
         if !base.is_file() {
             return Ok(None);
         }
-        abrir_base(&base, "OpenCode")?
-            .query_row(
-                "SELECT time_updated, (SELECT COUNT(*) FROM part WHERE session_id = session.id)
-                 FROM session WHERE id = ?1",
-                [&id],
-                |fila| Ok((fila.get(0)?, fila.get(1)?)),
-            )
+        let conexion = abrir_base(&base, "OpenCode")?;
+        let esquema = detectar_esquema(&conexion, &base)?;
+        let sql = format!(
+            "SELECT time_updated, (SELECT COUNT(*) FROM {parte} WHERE session_id = {sesion}.id)
+             FROM {sesion} WHERE id = ?1",
+            parte = esquema.parte,
+            sesion = esquema.sesion,
+        );
+        conexion
+            .query_row(&sql, [&id], |fila| Ok((fila.get(0)?, fila.get(1)?)))
             .optional()
             .with_context(|| format!("consultar la sesión {id} de OpenCode"))
     }
@@ -80,23 +133,33 @@ impl Lector for LectorOpenCode {
         let (base, id) = separar(archivo)
             .with_context(|| format!("candidato de OpenCode inválido: {}", archivo.display()))?;
         let conexion = abrir_base(&base, "OpenCode")?;
+        let esquema = detectar_esquema(&conexion, &base)?;
+        let campo_padre = if esquema.tiene_parent_id {
+            "parent_id"
+        } else {
+            "NULL AS parent_id"
+        };
+        let sql_sesion = format!(
+            "SELECT directory, time_created, time_updated, {campo_padre} FROM {} WHERE id = ?1",
+            esquema.sesion
+        );
         let sesion = conexion
-            .query_row(
-                "SELECT directory, time_created, time_updated FROM session WHERE id = ?1",
-                [&id],
-                |fila| {
-                    Ok((
-                        fila.get::<_, Option<String>>(0)?,
-                        fila.get::<_, i64>(1)?,
-                        fila.get::<_, i64>(2)?,
-                    ))
-                },
-            )
+            .query_row(&sql_sesion, [&id], |fila| {
+                Ok((
+                    fila.get::<_, Option<String>>(0)?,
+                    fila.get::<_, i64>(1)?,
+                    fila.get::<_, i64>(2)?,
+                    fila.get::<_, Option<String>>(3)?,
+                ))
+            })
             .optional()
             .with_context(|| format!("consultar la sesión {id} de OpenCode"))?;
-        let Some((directorio, creada, actualizada)) = sesion else {
+        let Some((directorio, creada, actualizada, parent_id)) = sesion else {
             return Ok(None);
         };
+        if parent_id.is_some_and(|padre| !padre.trim().is_empty()) {
+            return Ok(None);
+        }
 
         let mut lectura = Lectura::nueva();
         let mut meta = Metadatos {
@@ -104,12 +167,15 @@ impl Lector for LectorOpenCode {
             cwd: directorio,
             ..Metadatos::default()
         };
-        let mut consulta_mensajes = conexion.prepare(
-            "SELECT id, time_created, data FROM message WHERE session_id = ?1
+        let mut consulta_mensajes = conexion.prepare(&format!(
+            "SELECT id, time_created, data FROM {} WHERE session_id = ?1
              ORDER BY time_created, id",
-        )?;
-        let mut consulta_partes = conexion
-            .prepare("SELECT data FROM part WHERE message_id = ?1 ORDER BY time_created, id")?;
+            esquema.mensaje
+        ))?;
+        let mut consulta_partes = conexion.prepare(&format!(
+            "SELECT data FROM {} WHERE message_id = ?1 ORDER BY {}",
+            esquema.parte, esquema.orden_parte
+        ))?;
         let mut mensajes = consulta_mensajes.query([&id])?;
         while let Some(fila) = mensajes.next()? {
             let id_mensaje: String = fila.get(0)?;

@@ -12,9 +12,11 @@ use alejandria::conversaciones::{
     Conversacion, Edicion, ExtractoPrueba, Mensaje, Rol, guardar_copia, leer_copia,
 };
 use alejandria::documento::serializar;
+use alejandria::escriba::http::ProveedorHttp;
 use alejandria::escriba::proveedor::{
     FormatoSalida, Proveedor, ProveedorComando, ProveedorFijo, Respuesta, parsear_claude_json,
 };
+use alejandria::escriba::selector::SelectorProveedor;
 use alejandria::escriba::{Escriba, clasificar_prueba, instrucciones, validar_redaccion};
 use alejandria::indice::{DocIndexado, Indice, TipoDoc, TipoTrabajo, Uso};
 use alejandria::modelo::{
@@ -3137,4 +3139,467 @@ fn borrar_llamadas_huerfanas_conserva_las_de_un_proceso_vivo() {
     assert_eq!(borradas, 1);
     assert!(viva.is_dir(), "la carpeta de un proceso vivo no debe borrarse");
     assert!(!muerta.exists(), "la carpeta de un proceso muerto debe borrarse");
+}
+
+#[test]
+fn clasifica_salidas_node_dotnet_pester_y_go() {
+    for (texto, esperado) in [
+        ("# pass 4\n# fail 0", ResultadoPrueba::Paso),
+        ("# pass 3\n# fail 1", ResultadoPrueba::Fallo),
+        ("Passed!  - Failed:     0, Passed:    12", ResultadoPrueba::Paso),
+        ("Failed!  - Failed:     2, Passed:    10", ResultadoPrueba::Fallo),
+        ("Tests completed in 0.2s\nPassed: 5, Failed: 0", ResultadoPrueba::Paso),
+        ("ok  \texample.com/pkg\t0.123s", ResultadoPrueba::Paso),
+        ("--- FAIL: TestAlgo (0.00s)\nFAIL\texample.com/pkg", ResultadoPrueba::Fallo),
+    ] {
+        let extracto = ExtractoPrueba {
+            comando: "test".into(),
+            extracto: texto.into(),
+            n_mensaje: 1,
+            exit_code: None,
+        };
+        assert_eq!(clasificar_prueba(&extracto), esperado, "{texto}");
+    }
+}
+
+#[test]
+fn procesar_acta_acota_mensajes_ediciones_y_pruebas_al_punto_del_acta() {
+    let t0 = Utc::now() - Duracion::minutes(20);
+    let mut opciones = Opciones::nuevas();
+    opciones.sesion = Some("sesion-acotada".into());
+    let opciones = opciones.con_copias(move |contexto| {
+        vec![Conversacion {
+            herramienta: "codex".into(),
+            sesion: "sesion-acotada".into(),
+            cwd: contexto.ubicacion.clone(),
+            rama: Some("main".into()),
+            modelo: Some("gpt-5".into()),
+            inicio: t0,
+            fin: t0 + Duracion::minutes(18),
+            mensajes: vec![
+                Mensaje { n: 1, rol: Rol::Usuario, fecha: t0 + Duracion::minutes(1), texto: "PARTE-UNO inicio".into() },
+                Mensaje { n: 2, rol: Rol::Asistente, fecha: t0 + Duracion::minutes(3), texto: "PARTE-UNO fin".into() },
+                Mensaje { n: 3, rol: Rol::Usuario, fecha: t0 + Duracion::minutes(8), texto: "PARTE-DOS inicio".into() },
+                Mensaje { n: 4, rol: Rol::Asistente, fecha: t0 + Duracion::minutes(10), texto: "PARTE-DOS fin".into() },
+                Mensaje { n: 5, rol: Rol::Asistente, fecha: t0 + Duracion::minutes(16), texto: "POST-ACTA futuro".into() },
+            ],
+            ediciones: vec![
+                Edicion { ruta: "src/uno.rs".into(), n_mensaje: 2 },
+                Edicion { ruta: "src/dos.rs".into(), n_mensaje: 4 },
+                Edicion { ruta: "src/futuro.rs".into(), n_mensaje: 5 },
+            ],
+            pruebas: vec![
+                ExtractoPrueba { comando: "cargo test --test uno".into(), extracto: "1 passed".into(), n_mensaje: 2, exit_code: Some(0) },
+                ExtractoPrueba { comando: "cargo test --test dos".into(), extracto: "1 passed".into(), n_mensaje: 4, exit_code: Some(0) },
+                ExtractoPrueba { comando: "cargo test --test futuro".into(), extracto: "1 passed".into(), n_mensaje: 5, exit_code: Some(0) },
+            ],
+            tokens: None,
+            reconocidos: Default::default(),
+            no_reconocidos: Default::default(),
+        }]
+    });
+    let entorno = entorno_con(opciones, |_, _| {
+        vec![
+            Ok(json!({
+                "titulo": "Segunda parte",
+                "cuerpo": "Se hizo la segunda parte [fuente: conv:codex:sesion-acotada#m4].",
+                "componentes": []
+            })
+            .to_string()),
+        ]
+    });
+    let acta_1 = Acta {
+        id: "A-20261205-120001-a001".into(),
+        fecha: t0 + Duracion::minutes(5),
+        que_hice: "Primera parte".into(),
+        ..entorno.acta.clone()
+    };
+    let acta_2 = Acta {
+        id: "A-20261205-120002-a002".into(),
+        fecha: t0 + Duracion::minutes(12),
+        que_hice: "Segunda parte".into(),
+        ..entorno.acta.clone()
+    };
+    entorno.biblioteca.guardar_acta(acta_1).unwrap();
+    let acta_2 = entorno.biblioteca.guardar_acta(acta_2).unwrap();
+
+    entorno.escriba.procesar_acta(PROYECTO, &acta_2.id).unwrap();
+
+    let prompts = entorno.proveedor.recibido();
+    assert_eq!(prompts.len(), 1);
+    let material = &prompts[0];
+    assert!(material.contains("PARTE-DOS inicio") && material.contains("PARTE-DOS fin"));
+    assert!(!material.contains("PARTE-UNO"));
+    assert!(!material.contains("POST-ACTA futuro"));
+
+    let (cambio, _) = entorno
+        .biblioteca
+        .leer_cambio(PROYECTO, &alejandria::modelo::id_cambio_de_acta(&acta_2.id))
+        .unwrap();
+    assert_eq!(cambio.verificacion.pruebas.len(), 1);
+    assert_eq!(cambio.verificacion.pruebas[0].que, "cargo test --test dos");
+    assert!(cambio.archivos.iter().any(|a| a.ruta == "src/dos.rs"));
+    assert!(!cambio.archivos.iter().any(|a| a.ruta == "src/uno.rs" || a.ruta == "src/futuro.rs"));
+}
+
+struct VariableTemporal(&'static str);
+
+impl VariableTemporal {
+    fn definir(nombre: &'static str, valor: &str) -> Self {
+        unsafe {
+            std::env::set_var(nombre, valor);
+        }
+        Self(nombre)
+    }
+}
+
+impl Drop for VariableTemporal {
+    fn drop(&mut self) {
+        unsafe {
+            std::env::remove_var(self.0);
+        }
+    }
+}
+
+#[test]
+fn config_perfiles_legado_y_multiperfil_validacion() {
+    let temporal = TempDir::new().unwrap();
+    let base = r#"
+        [servidor]
+        direccion = "127.0.0.1:8090"
+        [rutas]
+        datos = "datos"
+        [vigilante]
+        intervalo_conversaciones_seg = 60
+        intervalo_documentos_min = 360
+        dias_codex = 3
+        [fuentes]
+        claude_code = "fuentes/claude"
+        codex = "fuentes/codex"
+        [exclusiones]
+        patrones = []
+        patrones_pruebas = []
+    "#;
+
+    let ruta_legado = temporal.path().join("legado.toml");
+    fs::write(
+        &ruta_legado,
+        format!(
+            "{base}\n[escriba]\nprograma = \"claude\"\nargumentos = [\"-p\", \"--model\", \"haiku\"]\nformato = \"claude_json\"\n"
+        ),
+    )
+    .unwrap();
+    let cfg_legado = Config::cargar(&ruta_legado).unwrap();
+    let (activo, perfiles) = cfg_legado.escriba.as_ref().unwrap().perfiles_efectivos().unwrap();
+    assert_eq!(activo, "predeterminado");
+    assert_eq!(perfiles.len(), 1);
+
+    let ruta_multi = temporal.path().join("multi.toml");
+    fs::write(
+        &ruta_multi,
+        format!(
+            "{base}
+            [escriba]
+            perfil_activo = \"ollama\"
+            [escriba.perfiles.openai_api]
+            tipo = \"openai\"
+            modelo = \"gpt-4o-mini\"
+            [escriba.perfiles.ollama]
+            tipo = \"openai\"
+            modelo = \"qwen2.5-coder:7b\"
+            url_base = \"http://127.0.0.1:11434/v1\"
+            [escriba.perfiles.gemini]
+            tipo = \"gemini\"
+            modelo = \"gemini-2.5-flash\"
+            "
+        ),
+    )
+    .unwrap();
+    let cfg_multi = Config::cargar(&ruta_multi).unwrap();
+    let (activo_multi, perfiles_multi) =
+        cfg_multi.escriba.as_ref().unwrap().perfiles_efectivos().unwrap();
+    assert_eq!(activo_multi, "ollama");
+    assert_eq!(perfiles_multi.len(), 3);
+
+    let ruta_invalida = temporal.path().join("invalida.toml");
+    fs::write(
+        &ruta_invalida,
+        format!(
+            "{base}
+            [escriba]
+            perfil_activo = \"no-existe\"
+            [escriba.perfiles.uno]
+            tipo = \"openai\"
+            modelo = \"gpt-4o-mini\"
+            "
+        ),
+    )
+    .unwrap();
+    assert!(Config::cargar(&ruta_invalida).is_err());
+
+    let ruta_url_mala = temporal.path().join("url_mala.toml");
+    fs::write(
+        &ruta_url_mala,
+        format!(
+            "{base}
+            [escriba.perfiles.uno]
+            tipo = \"openai\"
+            modelo = \"gpt-4o-mini\"
+            url_base = \"ftp://127.0.0.1:11434\"
+            "
+        ),
+    )
+    .unwrap();
+    assert!(Config::cargar(&ruta_url_mala).is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn proveedor_http_openai_ollama_anthropic_gemini_y_filtrado() {
+    use axum::Router;
+    use axum::extract::Json;
+    use axum::http::{HeaderMap, Uri};
+    use axum::routing::post;
+
+    #[derive(Default)]
+    struct Captura {
+        auth_openai: Vec<Option<String>>,
+        cuerpos_openai: Vec<Value>,
+        header_anthropic: Option<String>,
+        query_gemini: Option<String>,
+        header_gemini: Option<String>,
+    }
+
+    let captura = Arc::new(Mutex::new(Captura::default()));
+    let c_openai = Arc::clone(&captura);
+    let c_anthropic = Arc::clone(&captura);
+    let c_gemini = Arc::clone(&captura);
+
+    let app = Router::new()
+        .route(
+            "/v1/chat/completions",
+            post(move |headers: HeaderMap, Json(body): Json<Value>| {
+                let cap = Arc::clone(&c_openai);
+                async move {
+                    let auth = headers
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_owned);
+                    let mut guard = cap.lock().unwrap();
+                    guard.auth_openai.push(auth);
+                    guard.cuerpos_openai.push(body);
+                    Json(json!({
+                        "choices": [{"message": {"content": "respuesta openai"}}],
+                        "usage": {"prompt_tokens": 11, "completion_tokens": 7}
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/v1/messages",
+            post(move |headers: HeaderMap, Json(_body): Json<Value>| {
+                let cap = Arc::clone(&c_anthropic);
+                async move {
+                    cap.lock().unwrap().header_anthropic = headers
+                        .get("x-api-key")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_owned);
+                    Json(json!({
+                        "content": [
+                            {"type": "thinking", "thinking": "ignorar"},
+                            {"type": "text", "text": "parte uno "},
+                            {"type": "text", "text": "parte dos"}
+                        ],
+                        "usage": {
+                            "input_tokens": 10,
+                            "cache_creation_input_tokens": 2,
+                            "cache_read_input_tokens": 3,
+                            "output_tokens": 9
+                        }
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/v1beta/models/{modelo}",
+            post(move |headers: HeaderMap, uri: Uri, Json(_body): Json<Value>| {
+                let cap = Arc::clone(&c_gemini);
+                async move {
+                    let mut guard = cap.lock().unwrap();
+                    guard.query_gemini = uri.query().map(str::to_owned);
+                    guard.header_gemini = headers
+                        .get("x-goog-api-key")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_owned);
+                    Json(json!({
+                        "candidates": [{
+                            "content": {
+                                "parts": [
+                                    {"text": "pensamiento interno", "thought": true},
+                                    {"text": "respuesta gemini"}
+                                ]
+                            }
+                        }],
+                        "usageMetadata": {
+                            "promptTokenCount": 14,
+                            "candidatesTokenCount": 6,
+                            "thoughtsTokenCount": 4
+                        }
+                    }))
+                }
+            }),
+        );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dir = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let _g_openai =
+        VariableTemporal::definir("ALEJANDRIA_PRUEBA_OPENAI_KEY_1", "clave-openai-demo");
+    let _g_anthropic =
+        VariableTemporal::definir("ALEJANDRIA_PRUEBA_ANTHROPIC_KEY_1", "clave-anthropic-demo");
+    let _g_gemini =
+        VariableTemporal::definir("ALEJANDRIA_PRUEBA_GEMINI_KEY_1", "clave-gemini-demo");
+
+    // OpenAI con clave + filtrado previo de secretos (desde contexto #[tokio::test]).
+    let openai = ProveedorHttp::desde_openai(
+        "gpt-4o-mini".into(),
+        Some(format!("http://{dir}/v1")),
+        Some("ALEJANDRIA_PRUEBA_OPENAI_KEY_1".into()),
+        10,
+        None,
+    );
+    assert_eq!(openai.nombre(), "openai:gpt-4o-mini");
+    let resp = openai
+        .completar("Usa sk-CANARIOabcdefghijklmnopqrstuvwxyz0123456789")
+        .unwrap();
+    assert_eq!(resp.texto, "respuesta openai");
+    assert_eq!(resp.uso.tokens_entrada, 11);
+    assert_eq!(resp.uso.tokens_salida, 7);
+
+    // Ollama local (OpenAI sin API key).
+    let ollama = ProveedorHttp::desde_openai(
+        "qwen2.5-coder:7b".into(),
+        Some(format!("http://{dir}/v1")),
+        None,
+        10,
+        None,
+    );
+    assert_eq!(ollama.completar("hola").unwrap().texto, "respuesta openai");
+
+    // Anthropic.
+    let anthropic = ProveedorHttp::desde_anthropic(
+        "claude-haiku-4-5".into(),
+        Some(format!("http://{dir}")),
+        Some("ALEJANDRIA_PRUEBA_ANTHROPIC_KEY_1".into()),
+        10,
+        None,
+    );
+    let resp_a = anthropic.completar("hola").unwrap();
+    assert_eq!(resp_a.texto, "parte uno parte dos");
+    assert_eq!(resp_a.uso.tokens_entrada, 15);
+    assert_eq!(resp_a.uso.tokens_salida, 9);
+
+    // Gemini.
+    let gemini = ProveedorHttp::desde_gemini(
+        "gemini-2.5-flash".into(),
+        Some(format!("http://{dir}")),
+        Some("ALEJANDRIA_PRUEBA_GEMINI_KEY_1".into()),
+        10,
+        None,
+    );
+    let resp_g = gemini.completar("hola").unwrap();
+    assert_eq!(resp_g.texto, "respuesta gemini");
+    assert_eq!(resp_g.uso.tokens_entrada, 14);
+    assert_eq!(resp_g.uso.tokens_salida, 10);
+
+    // Variable de entorno ausente falla sin filtrar secretos.
+    let ausente = ProveedorHttp::desde_openai(
+        "gpt-4o-mini".into(),
+        Some(format!("http://{dir}/v1")),
+        Some("ALEJANDRIA_VARIABLE_AUSENTE_XYZ".into()),
+        10,
+        None,
+    );
+    let err = ausente.completar("hola").unwrap_err().to_string();
+    assert!(err.contains("ALEJANDRIA_VARIABLE_AUSENTE_XYZ"), "{err}");
+
+    let guard = captura.lock().unwrap();
+    assert_eq!(
+        guard.auth_openai,
+        vec![Some("Bearer clave-openai-demo".into()), None]
+    );
+    let prompt_enviado = guard.cuerpos_openai[0]["messages"][0]["content"]
+        .as_str()
+        .unwrap();
+    assert!(!prompt_enviado.contains("sk-CANARIO"), "{prompt_enviado}");
+    assert!(prompt_enviado.contains("[secreto eliminado"), "{prompt_enviado}");
+    assert_eq!(guard.header_anthropic.as_deref(), Some("clave-anthropic-demo"));
+    assert_eq!(guard.header_gemini.as_deref(), Some("clave-gemini-demo"));
+    assert!(guard.query_gemini.is_none());
+}
+
+#[test]
+fn selector_cambia_en_caliente_y_persiste_perfil_activo() {
+    let temporal = TempDir::new().unwrap();
+    let ruta_config = temporal.path().join("alejandria.toml");
+    fs::write(
+        &ruta_config,
+        r#"
+        [servidor]
+        direccion = "127.0.0.1:8090"
+        [rutas]
+        datos = "datos"
+        [vigilante]
+        intervalo_conversaciones_seg = 60
+        intervalo_documentos_min = 360
+        dias_codex = 3
+        [fuentes]
+        claude_code = "fuentes/claude"
+        codex = "fuentes/codex"
+        [exclusiones]
+        patrones = []
+        patrones_pruebas = []
+        [escriba]
+        perfil_activo = "alpha"
+        [escriba.perfiles.alpha]
+        tipo = "openai"
+        etiqueta = "Alpha"
+        modelo = "gpt-4o-mini"
+        url_base = "http://127.0.0.1:11434/v1"
+        [escriba.perfiles.beta]
+        tipo = "gemini"
+        etiqueta = "Beta"
+        modelo = "gemini-2.5-flash"
+        "#,
+    )
+    .unwrap();
+    let config = Config::cargar(&ruta_config).unwrap();
+
+    let selector = SelectorProveedor::desde_config(&config, temporal.path(), temporal.path()).unwrap();
+    assert!(selector.esta_configurado());
+    assert_eq!(selector.perfil_activo().as_deref(), Some("alpha"));
+    assert_eq!(selector.nombre(), "openai:gpt-4o-mini");
+
+    selector.seleccionar("beta").unwrap();
+    assert_eq!(selector.perfil_activo().as_deref(), Some("beta"));
+    assert_eq!(selector.nombre(), "gemini:gemini-2.5-flash");
+    assert!(selector.seleccionar("inexistente").is_err());
+
+    // Al reiniciar desde la misma carpeta de datos, recupera el perfil guardado.
+    let recargado =
+        SelectorProveedor::desde_config(&config, temporal.path(), temporal.path()).unwrap();
+    assert_eq!(recargado.perfil_activo().as_deref(), Some("beta"));
+    assert_eq!(recargado.nombre(), "gemini:gemini-2.5-flash");
+
+    // Si el archivo guardado apunta a un perfil borrado, cae al perfil configurado sin fallar.
+    fs::write(
+        temporal.path().join("datos/escriba/perfil_activo.txt"),
+        "eliminado",
+    )
+    .unwrap();
+    let respaldo =
+        SelectorProveedor::desde_config(&config, temporal.path(), temporal.path()).unwrap();
+    assert_eq!(respaldo.perfil_activo().as_deref(), Some("alpha"));
 }

@@ -184,11 +184,7 @@ impl Servidor {
         context: RequestContext<RoleServer>,
         Parameters(parametros): Parameters<RegistrarActaParametros>,
     ) -> CallToolResult {
-        let cliente_mcp = context
-            .peer
-            .peer_info()
-            .map(|informacion| informacion.client_info.name.clone())
-            .unwrap_or_else(|| "desconocido".into());
+        let cliente_mcp = agente_de_conexion(&context);
         let estado = self.estado.clone();
         let parametros = ParamsActa {
             proyecto: parametros.proyecto,
@@ -278,6 +274,74 @@ fn parsear_tipo(tipo: &str) -> anyhow::Result<TipoDoc> {
             "Tipo de documento inválido: usa acta, cambio, ficha, conversacion, doc_proyecto, idea, decision o componente."
         ),
     }
+}
+
+fn agente_de_conexion(context: &RequestContext<RoleServer>) -> String {
+    if let Some(parts) = context.extensions.get::<axum::http::request::Parts>() {
+        if let Some(agente) = parts
+            .uri
+            .query()
+            .and_then(|consulta| parametro_de_consulta(consulta, "agente"))
+            .filter(|valor| !valor.trim().is_empty())
+        {
+            return agente.trim().to_owned();
+        }
+        if let Some(agente) = parts
+            .headers
+            .get("x-alejandria-agente")
+            .and_then(|valor| valor.to_str().ok())
+            .map(str::trim)
+            .filter(|valor| !valor.is_empty())
+        {
+            return agente.to_owned();
+        }
+    }
+    context
+        .peer
+        .peer_info()
+        .map(|informacion| informacion.client_info.name.clone())
+        .map(|nombre| nombre.trim().to_owned())
+        .filter(|nombre| !nombre.is_empty())
+        .unwrap_or_else(|| "desconocido".into())
+}
+
+fn parametro_de_consulta(consulta: &str, clave: &str) -> Option<String> {
+    for par in consulta.split('&') {
+        let (k, v) = par.split_once('=').unwrap_or((par, ""));
+        if decodificar_porcentaje(k) == clave {
+            return Some(decodificar_porcentaje(v));
+        }
+    }
+    None
+}
+
+fn decodificar_porcentaje(texto: &str) -> String {
+    let bytes = texto.as_bytes();
+    let mut salida = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                salida.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).ok();
+                if let Some(valor) = hex.and_then(|s| u8::from_str_radix(s, 16).ok()) {
+                    salida.push(valor);
+                    i += 3;
+                } else {
+                    salida.push(bytes[i]);
+                    i += 1;
+                }
+            }
+            otro => {
+                salida.push(otro);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&salida).into_owned()
 }
 
 fn limite_por_defecto() -> usize {

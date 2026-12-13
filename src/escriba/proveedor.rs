@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fs;
 use std::fmt;
 use std::io::{self, Read, Write};
@@ -125,32 +126,54 @@ pub struct ProveedorComando {
 
 impl ProveedorComando {
     pub fn desde(c: &ConfigEscriba, config: &Config, raiz: &Path) -> ProveedorComando {
+        Self::desde_campos(
+            c.programa.as_deref().unwrap_or(""),
+            &c.argumentos,
+            &c.entorno,
+            &c.carpeta_trabajo,
+            c.formato,
+            c.limite_seg,
+            config,
+            raiz,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn desde_campos(
+        programa: &str,
+        argumentos: &[String],
+        entorno: &HashMap<String, String>,
+        carpeta_trabajo: &str,
+        formato: FormatoSalida,
+        limite_seg: u64,
+        config: &Config,
+        raiz: &Path,
+    ) -> ProveedorComando {
         let hogar = hogar_usuario();
-        let programa_ruta = PathBuf::from(&c.programa);
-        let programa = if programa_ruta.is_absolute()
-            || c.programa.starts_with("~/")
-            || c.programa.starts_with("~\\")
-            || c.programa.contains('/')
-            || c.programa.contains('\\')
+        let programa_ruta = PathBuf::from(programa);
+        let programa_resuelto = if programa_ruta.is_absolute()
+            || programa.starts_with("~/")
+            || programa.starts_with("~\\")
+            || programa.contains('/')
+            || programa.contains('\\')
         {
             config
-                .resolver(raiz, &hogar, &c.programa)
+                .resolver(raiz, &hogar, programa)
                 .to_string_lossy()
                 .into_owned()
         } else {
-            c.programa.clone()
+            programa.to_owned()
         };
         ProveedorComando {
-            programa,
-            argumentos: c.argumentos.clone(),
-            entorno: c
-                .entorno
+            programa: programa_resuelto,
+            argumentos: argumentos.to_vec(),
+            entorno: entorno
                 .iter()
                 .map(|(clave, valor)| (clave.clone(), valor.clone()))
                 .collect(),
-            carpeta_trabajo: config.resolver(raiz, &hogar, &c.carpeta_trabajo),
-            formato: c.formato,
-            limite_seg: c.limite_seg,
+            carpeta_trabajo: config.resolver(raiz, &hogar, carpeta_trabajo),
+            formato,
+            limite_seg,
         }
     }
 

@@ -254,10 +254,12 @@ static SENALES_DE_FALLO: LazyLock<RegexSet> = LazyLock::new(|| {
         r"(?i)(?:failures|errors)=[1-9]",
         // cargo: `test result: FAILED. 1 passed; 1 failed`.
         r"(?i)test result: failed",
-        // Línea que empieza con `error[E0425]:` (cargo) o `error:` (cargo, unittest). Se admite
-        // sangría: pasar por alto un error es peor que ver uno de más.
+        // unittest / node --test / dotnet test / go test
         r"(?im)^[ \t]*error(?:\[|:)",
         r"(?m)^[ \t]*FAILED ",
+        r"(?m)^[ \t]*# fail [1-9]\d*",
+        r"(?i)\bFailed!\s*-\s*Failed:\s*[1-9]\d*\b",
+        r"(?m)^(?:FAIL\s+\S+|--- FAIL:)",
         r"(?i)Traceback \(most recent call last\)",
     ])
     .expect("expresiones de fallo válidas")
@@ -273,6 +275,11 @@ static SENALES_DE_PASO: LazyLock<RegexSet> = LazyLock::new(|| {
         r"(?m)^OK(?: |\r?$)",
         // cargo y unittest detallado: `test a ... ok`.
         r"(?im)\.\.\. ok[ \t\r]*$",
+        // node --test TAP summary, dotnet test y Pester, go test
+        r"(?m)^[ \t]*# pass [1-9]\d*",
+        r"(?i)\bPassed!\s*-\s*Failed:\s*0\b",
+        r"(?i)\bPassed:\s*[1-9]\d*,\s*Failed:\s*0\b",
+        r"(?m)^ok\s+\S+",
     ])
     .expect("expresiones de paso válidas")
 });

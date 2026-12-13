@@ -19,7 +19,8 @@ use tracing_subscriber::{EnvFilter, Layer, prelude::*};
 
 use alejandria::app::{self, App};
 use alejandria::config::Config;
-use alejandria::escriba::proveedor::{Proveedor, ProveedorComando, Respuesta};
+use alejandria::escriba::proveedor::Proveedor;
+use alejandria::escriba::selector::SelectorProveedor;
 use alejandria::proyectos::cargar_proyectos;
 use alejandria::reconstruccion;
 use alejandria::secretos::Filtro;
@@ -66,18 +67,12 @@ enum Comando {
         #[arg(long, requires = "estimar")]
         rehacer: bool,
     },
-}
-
-struct ProveedorNoConfigurado;
-
-impl Proveedor for ProveedorNoConfigurado {
-    fn nombre(&self) -> String {
-        "sin configurar".into()
-    }
-
-    fn completar(&self, _instrucciones: &str) -> Result<Respuesta> {
-        bail!("El escriba no está configurado")
-    }
+    /// Lista los perfiles de modelo del escriba o cambia el perfil activo.
+    Modelo {
+        /// Identificador del perfil definido en `[escriba.perfiles]`. Si se omite, lista los disponibles.
+        #[arg(value_name = "PERFIL")]
+        perfil: Option<String>,
+    },
 }
 
 fn main() -> Result<ExitCode> {
@@ -111,8 +106,8 @@ async fn ejecutar(cli: Cli, config: &Config, raiz: &Path, hogar: &Path) -> Resul
         Comando::Servir => {
             let token = token_configurado(config)?;
             validar_direccion(&config.servidor.direccion, token.as_deref())?;
-            let app = armar_app(config, raiz, hogar)?;
-            servir(config, app, token).await
+            let (app, selector) = armar_app_con_selector(config, raiz, hogar)?;
+            servir_con_selector(config, app, Some(selector), token).await
         }
         Comando::Reindexar => {
             let app = armar_app(config, raiz, hogar)?;
@@ -127,10 +122,10 @@ async fn ejecutar(cli: Cli, config: &Config, raiz: &Path, hogar: &Path) -> Resul
             Ok(())
         }
         Comando::Ficha { slug } => {
-            if config.escriba.is_none() {
-                bail!("El escriba no está configurado; instala el CLI antes de generar fichas.");
+            let (app, selector) = armar_app_con_selector(config, raiz, hogar)?;
+            if !selector.esta_configurado() {
+                bail!("El escriba no está configurado; define [escriba] antes de generar fichas.");
             }
-            let app = armar_app(config, raiz, hogar)?;
             let uso = app.escriba.generar_ficha(&slug)?;
             println!(
                 "Ficha de {slug} actualizada ({} tokens de entrada, {} de salida).",
@@ -139,8 +134,39 @@ async fn ejecutar(cli: Cli, config: &Config, raiz: &Path, hogar: &Path) -> Resul
             Ok(())
         }
         Comando::Estado => {
-            let app = armar_app(config, raiz, hogar)?;
-            mostrar_estado(&app, config.escriba.is_some())
+            let (app, selector) = armar_app_con_selector(config, raiz, hogar)?;
+            mostrar_estado(&app, &selector)
+        }
+        Comando::Modelo { perfil } => {
+            let selector = SelectorProveedor::desde_config(config, raiz, hogar)?;
+            if !selector.esta_configurado() {
+                println!(
+                    "El escriba no está configurado; añade [escriba] o [escriba.perfiles.*] en alejandria.toml."
+                );
+                return Ok(());
+            }
+            match perfil {
+                Some(id) => {
+                    selector.seleccionar(&id)?;
+                    println!("Perfil activo del escriba cambiado a: {id}");
+                }
+                None => {
+                    let resumen = selector.resumen();
+                    for item in &resumen.perfiles {
+                        let marca = if item.activo { "*" } else { " " };
+                        let clave = match (&item.api_key_env, item.api_key_lista) {
+                            (Some(var), true) => format!(" · {var} lista"),
+                            (Some(var), false) => format!(" · falta {var}"),
+                            (None, _) => String::new(),
+                        };
+                        println!(
+                            "{marca} {} — {} [{}] ({}){clave}",
+                            item.id, item.etiqueta, item.tipo, item.detalle
+                        );
+                    }
+                }
+            }
+            Ok(())
         }
         Comando::Reintentar { id, todos, proyecto } => {
             let app = armar_app(config, raiz, hogar)?;
@@ -194,14 +220,32 @@ async fn ejecutar(cli: Cli, config: &Config, raiz: &Path, hogar: &Path) -> Resul
 }
 
 fn armar_app(config: &Config, raiz: &Path, hogar: &Path) -> Result<App> {
-    let proveedor: Arc<dyn Proveedor> = match config.escriba.as_ref() {
-        Some(escriba) => Arc::new(ProveedorComando::desde(escriba, config, raiz)),
-        None => Arc::new(ProveedorNoConfigurado),
-    };
-    app::armar(config, raiz, hogar, proveedor)
+    let (app, _) = armar_app_con_selector(config, raiz, hogar)?;
+    Ok(app)
 }
 
+fn armar_app_con_selector(
+    config: &Config,
+    raiz: &Path,
+    hogar: &Path,
+) -> Result<(App, Arc<SelectorProveedor>)> {
+    let selector = Arc::new(SelectorProveedor::desde_config(config, raiz, hogar)?);
+    let proveedor: Arc<dyn Proveedor> = selector.clone();
+    let app = app::armar(config, raiz, hogar, proveedor)?;
+    Ok((app, selector))
+}
+
+#[allow(dead_code)]
 async fn servir(config: &Config, app: App, token: Option<String>) -> Result<()> {
+    servir_con_selector(config, app, None, token).await
+}
+
+async fn servir_con_selector(
+    config: &Config,
+    app: App,
+    selector: Option<Arc<SelectorProveedor>>,
+    token: Option<String>,
+) -> Result<()> {
     let listener = tokio::net::TcpListener::bind(&config.servidor.direccion)
         .await
         .with_context(|| format!("escuchar en {}", config.servidor.direccion))?;
@@ -247,7 +291,11 @@ async fn servir(config: &Config, app: App, token: Option<String>) -> Result<()> 
     let detener_escriba = Arc::new(AtomicBool::new(false));
     let barrido = iniciar_barrido_periodico(Arc::clone(&app.escriba), detener_rx.clone());
 
-    let hilos_escriba = if config.escriba.is_some() {
+    let escriba_activo = selector
+        .as_ref()
+        .is_some_and(|sel| sel.esta_configurado())
+        || config.escriba.is_some();
+    let hilos_escriba = if escriba_activo {
         Arc::clone(&app.escriba).correr_hasta(Arc::clone(&detener_escriba))
     } else {
         tracing::warn!(
@@ -260,9 +308,12 @@ async fn servir(config: &Config, app: App, token: Option<String>) -> Result<()> 
     let tarea_vigilante = tokio::spawn(async move { vigilante.correr_hasta(detener_rx).await });
 
     tracing::info!(%direccion, "Alejandría está escuchando");
-    let resultado = axum::serve(listener, app::router(app.estado, token, direccion.port()))
-        .with_graceful_shutdown(esperar_senal_parada())
-        .await;
+    let resultado = axum::serve(
+        listener,
+        app::router_con_selector(app.estado, selector, token, direccion.port()),
+    )
+    .with_graceful_shutdown(esperar_senal_parada())
+    .await;
 
     tracing::info!("Deteniendo Alejandría limpiamente…");
     let _ = detener_tx.send(true);
@@ -299,7 +350,7 @@ async fn esperar_senal_parada() {
     }
 }
 
-fn mostrar_estado(app: &App, escriba_configurado: bool) -> Result<()> {
+fn mostrar_estado(app: &App, selector: &SelectorProveedor) -> Result<()> {
     let pendientes = app.estado.indice.trabajos_pendientes()?;
     let errores = app.estado.indice.trabajos_con_error(None)?;
     let esperan_proveedor = app.estado.indice.cantidad_trabajos_esperando_proveedor()?;
@@ -320,7 +371,13 @@ fn mostrar_estado(app: &App, escriba_configurado: bool) -> Result<()> {
             println!("{linea}");
         }
     }
-    if !escriba_configurado {
+    let resumen = selector.resumen();
+    if let Some(activo) = resumen.perfiles.iter().find(|perfil| perfil.activo) {
+        println!(
+            "Escriba activo: {} ({}) [{}]",
+            activo.etiqueta, activo.id, activo.tipo
+        );
+    } else {
         println!("El escriba no está configurado; los trabajos quedan pendientes de procesar.");
     }
     Ok(())
@@ -663,6 +720,18 @@ mod tests {
         let cli = Cli::try_parse_from(["alejandria", "reconstruir", "demo", "--estimar", "--rehacer"]).unwrap();
         assert!(matches!(cli.comando, Comando::Reconstruir { estimar: true, rehacer: true, .. }));
         assert!(Cli::try_parse_from(["alejandria", "reconstruir", "demo", "--rehacer"]).is_err());
+    }
+
+    #[test]
+    fn modelo_acepta_perfil_opcional() {
+        let sin_perfil = Cli::try_parse_from(["alejandria", "modelo"]).unwrap();
+        assert!(matches!(sin_perfil.comando, Comando::Modelo { perfil: None }));
+
+        let con_perfil = Cli::try_parse_from(["alejandria", "modelo", "ollama_local"]).unwrap();
+        assert!(matches!(
+            con_perfil.comando,
+            Comando::Modelo { perfil: Some(p) } if p == "ollama_local"
+        ));
     }
 
     #[test]

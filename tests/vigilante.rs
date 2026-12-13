@@ -881,3 +881,28 @@ fn zip_respeta_las_exclusiones_de_carpetas_y_archivos() {
         .collect();
     assert_eq!(ids, [format!("{}!ok.md", id_doc(&proyecto.join("handoffs/demo.zip")))]);
 }
+
+#[test]
+fn conversacion_sin_proyecto_registrado_no_se_marca_como_leida() {
+    let temporal = tempfile::tempdir().unwrap();
+    let raiz_biblioteca = temporal.path().join("datos/biblioteca");
+    let raiz_claude = temporal.path().join("fuentes/claude");
+    let carpeta_claude = raiz_claude.join("D--Trabajo-Motor-de-Datos");
+    fs::create_dir_all(&carpeta_claude).unwrap();
+    let sesion = carpeta_claude.join("sesion-tardia.jsonl");
+    fs::copy(fixture("claude_code_min.jsonl"), &sesion).unwrap();
+
+    let v = vigilante(
+        temporal.path(),
+        vec![Box::new(LectorClaudeCode { raiz: raiz_claude.clone() })],
+        vec![],
+    );
+    // Sin proyecto registrado, no se copia pero tampoco se envenena `lecturas`.
+    assert_eq!(v.pasada_conversaciones().unwrap(), 0);
+    assert!(v.indice.lectura("claude_code", &sesion.to_string_lossy()).unwrap().is_none());
+
+    // Al registrar el proyecto después, la siguiente pasada la copia sin reintentos ni hacks.
+    escribir_proyecto(&raiz_biblioteca);
+    assert_eq!(v.pasada_conversaciones().unwrap(), 1);
+    assert!(v.indice.obtener("conv:claude_code:sesion-tardia").unwrap().is_some());
+}

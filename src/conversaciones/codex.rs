@@ -10,7 +10,7 @@ use serde_json::Value;
 
 use super::{
     Conversacion, Lector, Lectura, Metadatos, Paso, Respuesta, Rol, SalidaPrueba, abrir_lineas,
-    entradas, fecha_de, fragmentos_texto, leer_lineas, sesion_de_archivo, textos, tokens_de,
+    entradas, fecha_de, fragmentos_texto, leer_lineas, sesion_de_archivo, tokens_de,
 };
 use crate::proyectos::ruta_dentro_de;
 
@@ -41,6 +41,11 @@ static ENCABEZADO_DE_SCRIPT: LazyLock<Regex> = LazyLock::new(|| {
 static CODIGO_DE_SALIDA: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?m)^[ \t]*exit_code[ \t]*[=:][ \t]*(-?\d+)[ \t]*\r?$\n?")
         .expect("regex de código de salida válida")
+});
+
+static PROCESO_SALIO: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?im)^[ \t]*Process exited with code[ \t]+(-?\d+)[ \t]*\r?$\n?")
+        .expect("regex de salida de proceso válida")
 });
 
 static RUTA_EDITADA: LazyLock<Regex> = LazyLock::new(|| {
@@ -199,7 +204,10 @@ impl Lector for LectorCodex {
                             Some("assistant") => Some(Rol::Asistente),
                             _ => None,
                         } {
-                            let texto = textos(&carga["content"], &["input_text", "output_text"]);
+                            let texto = fragmentos_texto(&carga["content"], &["input_text", "output_text"])
+                                .filter(|fragmento| rol != Rol::Usuario || !texto_inyectado(fragmento))
+                                .collect::<Vec<_>>()
+                                .join("\n");
                             lectura.mensaje(rol, fecha_de(&linea), &texto);
                             reconocido = true;
                         }
@@ -209,6 +217,9 @@ impl Lector for LectorCodex {
                     }
                     Some("function_call") => {
                         reconocido = llamada_de_funcion(&mut lectura, carga, pruebas);
+                    }
+                    Some("local_shell_call") => {
+                        reconocido = llamada_local(&mut lectura, carga, pruebas);
                     }
                     Some(tipo) if tipo.ends_with("_output") => {
                         if let (Some(id), Some(salida)) =
@@ -307,16 +318,73 @@ fn llamada_de_funcion(lectura: &mut Lectura, carga: &Value, pruebas: &RegexSet) 
         }
         return false;
     }
+    if carga["name"].as_str() == Some("write_stdin") {
+        let sesion = entrada["session_id"]
+            .as_u64()
+            .or_else(|| entrada["session_id"].as_str()?.trim().parse().ok());
+        if let (Some(id), Some(sesion)) = (carga["call_id"].as_str(), sesion) {
+            lectura.pasos(id, [Paso::Consulta(sesion)], false, pruebas);
+            return true;
+        }
+        return false;
+    }
     let comando = ["command", "cmd", "code"]
         .iter()
-        .find_map(|campo| entrada[campo].as_str())
-        .or_else(|| entrada.as_str());
+        .find_map(|campo| valor_comando(&entrada[campo]))
+        .or_else(|| valor_comando(entrada));
     if let (Some(id), Some(comando)) = (carga["call_id"].as_str(), comando) {
-        lectura.comando(id, comando, pruebas);
+        lectura.comando(id, &comando, pruebas);
         true
     } else {
         false
     }
+}
+
+fn llamada_local(lectura: &mut Lectura, carga: &Value, pruebas: &RegexSet) -> bool {
+    let comando = valor_comando(&carga["action"]["command"])
+        .or_else(|| valor_comando(&carga["command"]));
+    if let (Some(id), Some(comando)) = (carga["call_id"].as_str(), comando) {
+        lectura.comando(id, &comando, pruebas);
+        true
+    } else {
+        false
+    }
+}
+
+fn valor_comando(valor: &Value) -> Option<String> {
+    if let Some(texto) = valor.as_str() {
+        return Some(texto.to_owned());
+    }
+    let lista = valor.as_array()?;
+    let partes: Vec<&str> = lista.iter().filter_map(Value::as_str).collect();
+    if partes.is_empty() {
+        return None;
+    }
+    if partes.len() >= 3 {
+        let prog = partes[0].rsplit(['/', '\\']).next().unwrap_or(partes[0]).to_ascii_lowercase();
+        let bandera = partes[1].to_ascii_lowercase();
+        let es_shell = matches!(prog.as_str(), "bash" | "sh" | "zsh" | "bash.exe" | "sh.exe")
+            && matches!(bandera.as_str(), "-c" | "-lc")
+            || matches!(prog.as_str(), "powershell" | "pwsh" | "powershell.exe" | "pwsh.exe")
+                && matches!(bandera.as_str(), "-command" | "-c")
+            || matches!(prog.as_str(), "cmd" | "cmd.exe") && bandera == "/c";
+        if es_shell {
+            return Some(partes[2..].join(" "));
+        }
+    }
+    Some(partes.join(" "))
+}
+
+fn texto_inyectado(texto: &str) -> bool {
+    let texto = texto.trim_start();
+    [
+        "<environment_context>",
+        "<permissions instructions>",
+        "<INSTRUCTIONS>",
+        "<collaboration_mode>",
+    ]
+    .iter()
+    .any(|prefijo| texto.starts_with(prefijo))
 }
 
 fn registrar_parche(lectura: &mut Lectura, parche: &str) {
@@ -362,7 +430,13 @@ fn salida_en_texto(mut texto: String) -> SalidaPrueba {
     let codigo = CODIGO_DE_SALIDA
         .captures_iter(&texto)
         .filter_map(|linea| Some((linea.get(0)?.range(), linea[1].parse::<i64>().ok()?)))
-        .last();
+        .last()
+        .or_else(|| {
+            PROCESO_SALIO
+                .captures_iter(&texto)
+                .filter_map(|linea| Some((linea.get(0)?.range(), linea[1].parse::<i64>().ok()?)))
+                .last()
+        });
     let exit_code = codigo.map(|(rango, codigo)| {
         texto.replace_range(rango, "");
         codigo

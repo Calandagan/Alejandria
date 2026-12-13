@@ -20,9 +20,10 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::fs::{self, DirEntry, File};
 use std::io::{self, BufRead, BufReader, Read, Write as _};
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, ensure};
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -259,31 +260,52 @@ pub fn listar_copias(dir: &Path, herramienta: &str) -> Result<Vec<(PathBuf, Enca
 }
 
 pub fn mensajes_de_copia(cuerpo: &str, n: usize, vecinos: usize) -> Option<String> {
-    let mut inicio = 0;
-    let mut anclas = Vec::new();
-    for linea in cuerpo.split_inclusive('\n') {
-        if let Some(numero) = numero_de_ancla(linea) {
-            anclas.push((numero, inicio));
-        }
-        inicio += linea.len();
-    }
-    let indice = anclas.iter().position(|&(numero, _)| numero == n)?;
-    let inicio = anclas[indice.saturating_sub(vecinos)].1;
+    let anclas = anclas_de_copia(cuerpo);
+    let indice = anclas.iter().position(|&(numero, _, _, _)| numero == n)?;
+    let inicio = anclas[indice.saturating_sub(vecinos)].2;
     let siguiente = indice.saturating_add(vecinos).saturating_add(1);
     let fin = anclas
         .get(siguiente)
-        .map_or(cuerpo.len(), |&(_, inicio)| inicio);
+        .map_or(cuerpo.len(), |&(_, _, inicio, _)| inicio);
     Some(cuerpo[inicio..fin].trim_end().to_owned())
+}
+
+/// Anclas `(n, fecha, inicio_byte, fin_byte)` de los mensajes guardados en una copia.
+pub(crate) fn anclas_de_copia(cuerpo: &str) -> Vec<(usize, DateTime<Utc>, usize, usize)> {
+    let mut inicio = 0;
+    let mut cabeceras = Vec::new();
+    for linea in cuerpo.split_inclusive('\n') {
+        if let Some((numero, fecha)) = cabecera_de_ancla(linea) {
+            cabeceras.push((numero, fecha, inicio));
+        }
+        inicio += linea.len();
+    }
+    cabeceras
+        .iter()
+        .enumerate()
+        .map(|(i, &(numero, fecha, ini))| {
+            let fin = cabeceras
+                .get(i + 1)
+                .map_or(cuerpo.len(), |&(_, _, sig)| sig);
+            (numero, fecha, ini, fin)
+        })
+        .collect()
 }
 
 /// Número `n` de una línea `### m<n> · <rol> · <fecha>` de una copia. Exige el rol y una fecha
 /// RFC 3339 válidos: un encabezado citado en un mensaje no debe contar como ancla.
 pub(crate) fn numero_de_ancla(linea: &str) -> Option<usize> {
+    cabecera_de_ancla(linea).map(|(numero, _)| numero)
+}
+
+fn cabecera_de_ancla(linea: &str) -> Option<(usize, DateTime<Utc>)> {
     let linea = linea.trim_end_matches(['\r', '\n']).strip_prefix("### m")?;
     let (numero, resto) = linea.split_once(" · ")?;
     let (rol, fecha) = resto.split_once(" · ")?;
-    if matches!(rol, "usuario" | "asistente") && DateTime::parse_from_rfc3339(fecha).is_ok() {
-        return numero.parse().ok();
+    if matches!(rol, "usuario" | "asistente")
+        && let Ok(fecha) = DateTime::parse_from_rfc3339(fecha)
+    {
+        return Some((numero.parse().ok()?, fecha.to_utc()));
     }
     None
 }
@@ -342,11 +364,86 @@ fn archivos_con_extension(dir: &Path, extension: &str) -> Result<Vec<PathBuf>> {
     Ok(archivos)
 }
 
-/// Abre la base SQLite de otra herramienta en solo lectura con una URI `immutable=1`: no toma
-/// bloqueos ni crea `-wal`, `-shm` o `-journal` junto a ella. Lo que la herramienta aún no pasó
-/// del WAL a la base principal no se ve; aparece en una pasada posterior. `herramienta` solo
-/// nombra el origen en el mensaje de error.
-fn abrir_base(base: &Path, herramienta: &str) -> Result<Connection> {
+/// Conexión SQLite de solo lectura lógica. Si la base de origen tiene un `-wal` con datos sin
+/// consolidar, copia `.db` y `-wal` a una carpeta temporal efímera para reproducir el WAL sin
+/// escribir ni bloquear la carpeta original; de lo contrario abre con `mode=ro&immutable=1`.
+///
+/// El orden de campos es intencional: `conexion` se cierra antes de borrar `_temporal` en Windows.
+pub(super) struct BaseLectura {
+    conexion: Connection,
+    _temporal: Option<CarpetaBaseTemporal>,
+}
+
+impl Deref for BaseLectura {
+    type Target = Connection;
+
+    fn deref(&self) -> &Self::Target {
+        &self.conexion
+    }
+}
+
+struct CarpetaBaseTemporal(PathBuf);
+
+impl Drop for CarpetaBaseTemporal {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn abrir_base(base: &Path, herramienta: &str) -> Result<BaseLectura> {
+    let wal = PathBuf::from(format!("{}-wal", base.display()));
+    let tiene_wal = fs::metadata(&wal).is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0);
+    if !tiene_wal {
+        return abrir_base_inmutable(base, herramienta);
+    }
+    match abrir_copia_wal(base, &wal, herramienta) {
+        Ok(lectura) => Ok(lectura),
+        Err(_) => match abrir_copia_wal(base, &wal, herramienta) {
+            Ok(lectura) => Ok(lectura),
+            Err(_) => abrir_base_inmutable(base, herramienta),
+        },
+    }
+}
+
+fn abrir_copia_wal(base: &Path, wal: &Path, herramienta: &str) -> Result<BaseLectura> {
+    let carpeta = loop {
+        let ruta = std::env::temp_dir().join(format!(
+            "alejandria-sqlite-{}-{:016x}",
+            std::process::id(),
+            fastrand::u64(..)
+        ));
+        match fs::create_dir(&ruta) {
+            Ok(()) => break CarpetaBaseTemporal(ruta),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("crear carpeta temporal para leer la base de {herramienta}")
+                });
+            }
+        }
+    };
+    let copia_db = carpeta.0.join("copia.db");
+    let copia_wal = carpeta.0.join("copia.db-wal");
+    fs::copy(base, &copia_db)
+        .with_context(|| format!("copiar la base de {herramienta} {}", base.display()))?;
+    // Si otro proceso truncó o borró el WAL entre la comprobación y la copia, seguimos con la DB.
+    let _ = fs::copy(wal, &copia_wal);
+    let conexion = Connection::open_with_flags(
+        &copia_db,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .with_context(|| format!("abrir la copia WAL de {herramienta} {}", base.display()))?;
+    conexion.busy_timeout(Duration::from_millis(500))?;
+    conexion
+        .query_row("PRAGMA schema_version", [], |_| Ok(()))
+        .with_context(|| format!("validar la copia WAL de {herramienta} {}", base.display()))?;
+    Ok(BaseLectura {
+        conexion,
+        _temporal: Some(carpeta),
+    })
+}
+
+fn abrir_base_inmutable(base: &Path, herramienta: &str) -> Result<BaseLectura> {
     let mut uri = String::from("file:///");
     for caracter in base.to_string_lossy().replace('\\', "/").chars() {
         match caracter {
@@ -358,11 +455,15 @@ fn abrir_base(base: &Path, herramienta: &str) -> Result<Connection> {
         }
     }
     uri.push_str("?mode=ro&immutable=1");
-    Connection::open_with_flags(
+    let conexion = Connection::open_with_flags(
         &uri,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
     )
-    .with_context(|| format!("abrir la base de {herramienta} {}", base.display()))
+    .with_context(|| format!("abrir la base de {herramienta} {}", base.display()))?;
+    Ok(BaseLectura {
+        conexion,
+        _temporal: None,
+    })
 }
 
 /// Abre un archivo de líneas. Si el nombre termina en `.zst`, lo decodifica en streaming (todos
@@ -549,10 +650,106 @@ static HEREDOC: LazyLock<Regex> = LazyLock::new(|| {
 /// los cuerpos, se separa en segmentos y solo se comparan los primeros tokens de cada uno,
 /// que es donde está el programa que se ejecuta.
 pub fn es_prueba(comando: &str, pruebas: &RegexSet) -> bool {
-    sin_cuerpos_de_heredoc(comando)
-        .split(['\n', ';', '|'])
-        .flat_map(|trozo| trozo.split("&&"))
-        .any(|segmento| segmento_es_prueba(segmento, pruebas))
+    let limpio = sin_cuerpos_de_heredoc(comando);
+    dividir_segmentos_comando(&limpio)
+        .into_iter()
+        .any(|segmento| segmento_es_prueba(&segmento, pruebas))
+}
+
+/// Divide un comando en segmentos (`\n`, `;`, `|`, `&&`, `||`) respetando comillas simples,
+/// comillas dobles y escapes fuera de comillas simples.
+fn dividir_segmentos_comando(comando: &str) -> Vec<String> {
+    let mut segmentos = Vec::new();
+    let mut actual = String::new();
+    let mut comilla: Option<char> = None;
+    let mut chars = comando.chars().peekable();
+    while let Some(c) = chars.next() {
+        if let Some(q) = comilla {
+            actual.push(c);
+            if c == q {
+                comilla = None;
+            } else if c == '\\' && q == '"' && let Some(siguiente) = chars.next() {
+                actual.push(siguiente);
+            }
+            continue;
+        }
+        match c {
+            '\'' | '"' => {
+                comilla = Some(c);
+                actual.push(c);
+            }
+            '\\' => {
+                actual.push(c);
+                if matches!(chars.peek(), Some(';' | '|' | '&' | '\'' | '"' | '\n')) {
+                    if let Some(siguiente) = chars.next() {
+                        actual.push(siguiente);
+                    }
+                }
+            }
+            '\n' | ';' => {
+                segmentos.push(std::mem::take(&mut actual));
+            }
+            '|' => {
+                if chars.peek() == Some(&'|') {
+                    chars.next();
+                }
+                segmentos.push(std::mem::take(&mut actual));
+            }
+            '&' if chars.peek() == Some(&'&') => {
+                chars.next();
+                segmentos.push(std::mem::take(&mut actual));
+            }
+            otro => actual.push(otro),
+        }
+    }
+    if !actual.is_empty() {
+        segmentos.push(actual);
+    }
+    segmentos
+}
+
+/// Divide un segmento de shell en tokens respetando comillas para conservar rutas con espacios.
+fn dividir_tokens_shell(segmento: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut actual = String::new();
+    let mut en_token = false;
+    let mut comilla: Option<char> = None;
+    let mut chars = segmento.chars().peekable();
+    while let Some(c) = chars.next() {
+        if let Some(q) = comilla {
+            if c == q {
+                comilla = None;
+            } else if c == '\\' && q == '"' && matches!(chars.peek(), Some('"' | '\\')) {
+                if let Some(siguiente) = chars.next() {
+                    actual.push(siguiente);
+                }
+            } else {
+                actual.push(c);
+            }
+            en_token = true;
+            continue;
+        }
+        match c {
+            '\'' | '"' => {
+                comilla = Some(c);
+                en_token = true;
+            }
+            c if c.is_whitespace() => {
+                if en_token {
+                    tokens.push(std::mem::take(&mut actual));
+                    en_token = false;
+                }
+            }
+            otro => {
+                actual.push(otro);
+                en_token = true;
+            }
+        }
+    }
+    if en_token {
+        tokens.push(actual);
+    }
+    tokens
 }
 
 /// Quita el contenido de heredocs de shell y de here-strings de PowerShell, que es texto
@@ -596,7 +793,8 @@ fn sin_cuerpos_de_heredoc(comando: &str) -> String {
 }
 
 fn segmento_es_prueba(segmento: &str, pruebas: &RegexSet) -> bool {
-    let tokens: Vec<&str> = segmento.split_whitespace().collect();
+    let tokens = dividir_tokens_shell(segmento);
+    let tokens: Vec<&str> = tokens.iter().map(String::as_str).collect();
     // Variables de entorno y envoltorios que preceden al programa real.
     let mut inicio = 0;
     while let Some(&token) = tokens.get(inicio) {
@@ -617,16 +815,21 @@ fn segmento_es_prueba(segmento: &str, pruebas: &RegexSet) -> bool {
     let Some((&primero, resto)) = tokens.split_first() else {
         return false;
     };
-    let verbo = primero.trim_matches(['(', '`', '"', '\'']).to_lowercase();
+    let verbo = nombre_ejecutable(primero).to_lowercase();
     if VERBOS_DE_LECTURA.contains(&verbo.as_str()) {
         return false;
     }
-    // Las opciones distinguen comandos como `node --test`. Las rutas y asignaciones pueden
-    // contener nombres de pruebas sin que el comando las ejecute.
-    let cabeza = tokens
-        .iter()
-        .copied()
-        .filter(|token| !es_ruta(token) && !token.contains('='))
+    // Si el ejecutable tiene ruta o extensión Windows (`cargo.exe`, `C:\...\npm.cmd`), se
+    // normaliza a su nombre base en la posición de comando, mientras los argumentos de ruta en
+    // `resto` se filtran para no confundir rutas de archivos con pruebas.
+    let ejecutable = nombre_ejecutable(primero);
+    let cabeza = std::iter::once(ejecutable)
+        .chain(
+            resto
+                .iter()
+                .copied()
+                .filter(|token| !es_ruta(token) && !token.contains('=')),
+        )
         .take(TOKENS_DE_CABEZA)
         .collect::<Vec<_>>()
         .join(" ");
@@ -634,19 +837,29 @@ fn segmento_es_prueba(segmento: &str, pruebas: &RegexSet) -> bool {
     if pruebas.matches(&cabeza).into_iter().any(|i| !anclado(i)) {
         return true;
     }
-    // Los patrones anclados conservan la posición de los argumentos. Solo se reduce la
-    // ruta del ejecutable a su nombre, con separadores de Windows y Unix.
-    let ejecutable = if es_ruta(primero) {
-        primero.trim_matches(['"', '\'']).rsplit(['/', '\\']).next().unwrap_or(primero)
-    } else {
-        primero
-    };
+    // Los patrones anclados conservan la posición exacta de cada argumento.
     let cabeza_real = std::iter::once(ejecutable)
         .chain(resto.iter().copied())
         .take(TOKENS_DE_CABEZA)
         .collect::<Vec<_>>()
         .join(" ");
     pruebas.matches(&cabeza_real).into_iter().any(anclado)
+}
+
+fn nombre_ejecutable(token: &str) -> &str {
+    let base = token
+        .trim_matches(['(', '`', '"', '\''])
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(token);
+    for ext in [".exe", ".cmd", ".bat", ".ps1"] {
+        if base.len() > ext.len()
+            && base[base.len() - ext.len()..].eq_ignore_ascii_case(ext)
+        {
+            return &base[..base.len() - ext.len()];
+        }
+    }
+    base
 }
 
 fn es_ruta(token: &str) -> bool {
@@ -912,6 +1125,10 @@ impl Lectura {
                 }
             }
         }
+    }
+
+    pub(super) fn actualizar_proceso(&mut self, sesion: u64, salida: SalidaPrueba) {
+        self.consultar(sesion, salida);
     }
 
     /// Suma la salida de una consulta a la prueba de ese proceso y la cierra si ya terminó.
